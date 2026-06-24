@@ -18,18 +18,7 @@ import subprocess
 import sys
 import signal
 
-# --- 1. CONFIGURACIÓN ---from datetime import datetime
-
-# Generar fecha y hora actual
-fecha_publicacion = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-# Ejemplo de inserción en la tabla boletas
-run_query(
-    "INSERT INTO boletas (movimiento, descripcion, tracto, operador, fecha_publicacion) VALUES (?, ?, ?, ?, ?)",
-    (movimiento, descripcion, tracto, operador, fecha_publicacion)
-)
-
-
+# --- 1. CONFIGURACIÓN ---
 LOGO_FILE = "OTD Logo.png" 
 
 st.set_page_config(
@@ -93,50 +82,204 @@ st.markdown(f"""
     div[data-testid="stVerticalBlock"] > div > .stButton > button[kind="primary"] {{ 
         background: linear-gradient(135deg, #002B5B 0%, #004e92 100%); color: white; 
     }}
+    
+    /* Legibilidad de etiquetas, radios, checkboxes y textos */
+    label, .stWidgetLabel, div[data-testid="stWidgetLabel"] p, 
+    span[data-testid="stWidgetLabel"], div[role="radiogroup"] label, 
+    div[data-testid="stCheckbox"] label, div[data-testid="stMarkdownContainer"] p,
+    .stMarkdown p, .stSubheader p {{
+        color: #f8fafc !important; /* Slate 50 */
+    }}
+    
+    /* Legibilidad de pestañas (Tabs) */
+    button[data-baseweb="tab"] p {{
+        color: #cbd5e1 !important; /* Slate 300 */
+    }}
+    button[data-baseweb="tab"][aria-selected="true"] p {{
+        color: #ffffff !important; /* Blanco */
+        font-weight: 700 !important;
+    }}
     </style>
     """, unsafe_allow_html=True)
 
+
 # --- 5. DB & HELPERS ---
+import psycopg2
+
+def get_connection():
+    is_postgres = "postgres_url" in st.secrets and st.secrets["postgres_url"] and "[YOUR-PASSWORD]" not in st.secrets["postgres_url"]
+    if is_postgres:
+        return psycopg2.connect(st.secrets["postgres_url"])
+    else:
+        return sqlite3.connect(DB_NAME)
+
+def translate_sqlite_to_postgres(query):
+    query = query.replace("?", "%s")
+    ql = query.lower().strip()
+    if ql.startswith("insert or ignore into"):
+        if "notepad" in ql:
+            if "%s" in query:
+                query = "INSERT INTO notepad (id, contenido) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING"
+            else:
+                query = "INSERT INTO notepad (id, contenido) VALUES (1, '') ON CONFLICT (id) DO NOTHING"
+        elif "choferes" in ql:
+            if "select" in ql:
+                query = "INSERT INTO choferes (nombre) SELECT DISTINCT operador FROM flota WHERE operador IS NOT NULL AND operador != '' ON CONFLICT (nombre) DO NOTHING"
+            else:
+                query = "INSERT INTO choferes (nombre, tipo) VALUES (%s, %s) ON CONFLICT (nombre) DO NOTHING"
+        elif "camiones" in ql:
+            if "select" in ql:
+                query = "INSERT INTO camiones (tracto, placas) SELECT DISTINCT tracto, placas FROM flota WHERE tracto IS NOT NULL AND tracto != '' ON CONFLICT (tracto) DO NOTHING"
+            else:
+                query = "INSERT INTO camiones (tracto, placas) VALUES (%s, %s) ON CONFLICT (tracto) DO NOTHING"
+        elif "cajas" in ql:
+            if "select" in ql:
+                query = "INSERT INTO cajas (caja) SELECT DISTINCT caja FROM panel WHERE caja IS NOT NULL AND caja != '' AND caja != 'N/A' ON CONFLICT (caja) DO NOTHING"
+            else:
+                query = "INSERT INTO cajas (caja) VALUES (%s) ON CONFLICT (caja) DO NOTHING"
+        elif "cat_vencimientos" in ql:
+            query = "INSERT INTO cat_vencimientos VALUES (%s) ON CONFLICT (tipo) DO NOTHING"
+            
+    elif ql.startswith("insert or replace into"):
+        if "config" in ql:
+            if "'tc'" in ql or '"tc"' in ql:
+                query = "INSERT INTO config (clave, valor) VALUES ('TC', %s) ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor"
+            else:
+                query = "INSERT INTO config (clave, valor) VALUES (%s, %s) ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor"
+        elif "mantenimiento" in ql:
+            query = "INSERT INTO mantenimiento VALUES (%s, %s, %s, %s) ON CONFLICT (unidad) DO UPDATE SET ultimo_servicio_millas = EXCLUDED.ultimo_servicio_millas, intervalo_millas = EXCLUDED.intervalo_millas, fecha_servicio = EXCLUDED.fecha_servicio"
+            
+    return query
+
 def run_query(query, params=()):
-    conn = sqlite3.connect(DB_NAME); c = conn.cursor()
-    try:
-        c.execute(query, params)
-        if query.lower().strip().startswith("select") or query.lower().strip().startswith("pragma"):
-            res = c.fetchall()
+    is_postgres = "postgres_url" in st.secrets and st.secrets["postgres_url"] and "[YOUR-PASSWORD]" not in st.secrets["postgres_url"]
+    
+    if is_postgres:
+        query_translated = translate_sqlite_to_postgres(query)
+        conn = get_connection()
+        c = conn.cursor()
+        try:
+            c.execute(query_translated, params)
+            ql = query_translated.lower().strip()
+            if ql.startswith("select") or ql.startswith("pragma") or ql.startswith("show") or "returning" in ql:
+                res = c.fetchall()
+                conn.close()
+                return res
+            else:
+                conn.commit()
+                conn.close()
+                return True
+        except Exception as e:
+            st.error(f"Postgres Error: {e}\nQuery: {query_translated}\nParams: {params}")
             conn.close()
-            return res
-        else:
-            conn.commit()
+            return False
+    else:
+        conn = get_connection()
+        c = conn.cursor()
+        try:
+            c.execute(query, params)
+            if query.lower().strip().startswith("select") or query.lower().strip().startswith("pragma"):
+                res = c.fetchall()
+                conn.close()
+                return res
+            else:
+                conn.commit()
+                conn.close()
+                return True
+        except Exception as e:
+            st.error(f"SQLite Error: {e}")
             conn.close()
-            return True
-    except Exception as e:
-        st.error(f"DB Error: {e}")
-        conn.close()
-        return False
+            return False
 
 def check_col_exists(table, col):
-    try:
-        info = run_query(f"PRAGMA table_info({table})")
-        for col_info in info:
-            if col_info[1] == col: return True
-        return False
-    except: return False
+    is_postgres = "postgres_url" in st.secrets and st.secrets["postgres_url"] and "[YOUR-PASSWORD]" not in st.secrets["postgres_url"]
+    if is_postgres:
+        try:
+            res = run_query("SELECT 1 FROM information_schema.columns WHERE table_name = ? AND column_name = ?", (table.lower(), col.lower()))
+            return len(res) > 0
+        except:
+            return False
+    else:
+        try:
+            info = run_query(f"PRAGMA table_info({table})")
+            for col_info in info:
+                if col_info[1] == col: return True
+            return False
+        except: return False
 
 def init_db():
-    run_query('''CREATE TABLE IF NOT EXISTS panel (fecha TEXT, movimiento TEXT, cliente TEXT, operador TEXT, tracto TEXT, caja TEXT, factura TEXT, folio_cp TEXT, bascula TEXT, costo_final REAL, moneda TEXT, ip_log TEXT, status_dia TEXT DEFAULT 'CONFIRMADO', ups TEXT, profepa TEXT)''')
-    run_query('''CREATE TABLE IF NOT EXISTS gastos (fecha TEXT, factura TEXT, tracto TEXT, caja TEXT, estado TEXT, operador TEXT, costo_cruce REAL, moneda TEXT)''')
-    run_query('''CREATE TABLE IF NOT EXISTS boletas (fecha TEXT, movimiento TEXT, descripcion TEXT, tracto TEXT, caja TEXT, d_caja TEXT, yarda TEXT, operador TEXT, sellos TEXT, folio_cp TEXT, boleta TEXT, cobro TEXT)''')
-    run_query('''CREATE TABLE IF NOT EXISTS config (clave TEXT PRIMARY KEY, valor TEXT)''')
-    run_query('''CREATE TABLE IF NOT EXISTS flota (tracto TEXT PRIMARY KEY, operador TEXT, placas TEXT)''') 
-    run_query('''CREATE TABLE IF NOT EXISTS vencimientos (id INTEGER PRIMARY KEY AUTOINCREMENT, unidad TEXT, tipo TEXT, fecha_venc TEXT, notas TEXT)''')
-    run_query('''CREATE TABLE IF NOT EXISTS cat_vencimientos (tipo TEXT PRIMARY KEY)''')
-    run_query('''CREATE TABLE IF NOT EXISTS mantenimiento (unidad TEXT PRIMARY KEY, ultimo_servicio_millas REAL, intervalo_millas REAL, fecha_servicio TEXT)''')
-    run_query('''CREATE TABLE IF NOT EXISTS notepad (id INTEGER PRIMARY KEY, contenido TEXT)''')
-    run_query("INSERT OR IGNORE INTO notepad (id, contenido) VALUES (1, '')")
+    is_postgres = "postgres_url" in st.secrets and st.secrets["postgres_url"] and "[YOUR-PASSWORD]" not in st.secrets["postgres_url"]
+    
+    if is_postgres:
+        run_query("""CREATE TABLE IF NOT EXISTS panel (
+            rowid SERIAL PRIMARY KEY,
+            fecha TEXT, movimiento TEXT, cliente TEXT, operador TEXT, tracto TEXT, caja TEXT, 
+            factura TEXT, folio_cp TEXT, bascula TEXT, costo_final DOUBLE PRECISION, moneda TEXT, 
+            ip_log TEXT, status_dia TEXT DEFAULT 'CONFIRMADO', ups TEXT, profepa TEXT, hora TEXT, 
+            carta_porte TEXT DEFAULT 'NO', manifiesto TEXT DEFAULT 'NO', destino TEXT DEFAULT ''
+        )""")
+        run_query("""CREATE TABLE IF NOT EXISTS gastos (
+            rowid SERIAL PRIMARY KEY,
+            fecha TEXT, factura TEXT, tracto TEXT, caja TEXT, estado TEXT, operador TEXT, 
+            costo_cruce DOUBLE PRECISION, moneda TEXT
+        )""")
+        run_query("""CREATE TABLE IF NOT EXISTS boletas (
+            rowid SERIAL PRIMARY KEY,
+            fecha TEXT, movimiento TEXT, descripcion TEXT, tracto TEXT, caja TEXT, d_caja TEXT, 
+            yarda TEXT, operador TEXT, sellos TEXT, folio_cp TEXT, boleta TEXT, cobro TEXT
+        )""")
+        run_query("CREATE TABLE IF NOT EXISTS config (clave TEXT PRIMARY KEY, valor TEXT)")
+        run_query("CREATE TABLE IF NOT EXISTS flota (tracto TEXT PRIMARY KEY, operador TEXT, placas TEXT)")
+        run_query("CREATE TABLE IF NOT EXISTS vencimientos (id SERIAL PRIMARY KEY, unidad TEXT, tipo TEXT, fecha_venc TEXT, notas TEXT)")
+        run_query("CREATE TABLE IF NOT EXISTS historial_vencimientos (id SERIAL PRIMARY KEY, unidad TEXT, tipo TEXT, fecha_venc TEXT, fecha_completado TEXT)")
+        run_query("CREATE TABLE IF NOT EXISTS cat_vencimientos (tipo TEXT PRIMARY KEY)")
+        run_query("CREATE TABLE IF NOT EXISTS mantenimiento (unidad TEXT PRIMARY KEY, ultimo_servicio_millas DOUBLE PRECISION, intervalo_millas DOUBLE PRECISION, fecha_servicio TEXT)")
+        run_query("CREATE TABLE IF NOT EXISTS notepad (id INTEGER PRIMARY KEY, contenido TEXT)")
+        run_query("INSERT OR IGNORE INTO notepad (id, contenido) VALUES (1, '')")
+        
+        # Nuevas tablas para conductores, camiones y cajas separados:
+        run_query("CREATE TABLE IF NOT EXISTS choferes (nombre TEXT PRIMARY KEY, tipo TEXT DEFAULT 'TRANSFER')")
+        run_query("CREATE TABLE IF NOT EXISTS camiones (tracto TEXT PRIMARY KEY, placas TEXT)")
+        run_query("CREATE TABLE IF NOT EXISTS cajas (caja TEXT PRIMARY KEY)")
+    else:
+        run_query('''CREATE TABLE IF NOT EXISTS panel (fecha TEXT, movimiento TEXT, cliente TEXT, operador TEXT, tracto TEXT, caja TEXT, factura TEXT, folio_cp TEXT, bascula TEXT, costo_final REAL, moneda TEXT, ip_log TEXT, status_dia TEXT DEFAULT 'CONFIRMADO', ups TEXT, profepa TEXT, hora TEXT, carta_porte TEXT DEFAULT 'NO', manifiesto TEXT DEFAULT 'NO', destino TEXT DEFAULT '')''')
+        run_query('''CREATE TABLE IF NOT EXISTS gastos (fecha TEXT, factura TEXT, tracto TEXT, caja TEXT, estado TEXT, operador TEXT, costo_cruce REAL, moneda TEXT)''')
+        run_query('''CREATE TABLE IF NOT EXISTS boletas (fecha TEXT, movimiento TEXT, descripcion TEXT, tracto TEXT, caja TEXT, d_caja TEXT, yarda TEXT, operador TEXT, sellos TEXT, folio_cp TEXT, boleta TEXT, cobro TEXT)''')
+        run_query('''CREATE TABLE IF NOT EXISTS config (clave TEXT PRIMARY KEY, valor TEXT)''')
+        run_query('''CREATE TABLE IF NOT EXISTS flota (tracto TEXT PRIMARY KEY, operador TEXT, placas TEXT)''') 
+        run_query('''CREATE TABLE IF NOT EXISTS vencimientos (id INTEGER PRIMARY KEY AUTOINCREMENT, unidad TEXT, tipo TEXT, fecha_venc TEXT, notas TEXT)''')
+        run_query('''CREATE TABLE IF NOT EXISTS historial_vencimientos (id INTEGER PRIMARY KEY AUTOINCREMENT, unidad TEXT, tipo TEXT, fecha_venc TEXT, fecha_completado TEXT)''')
+        run_query('''CREATE TABLE IF NOT EXISTS cat_vencimientos (tipo TEXT PRIMARY KEY)''')
+        run_query('''CREATE TABLE IF NOT EXISTS mantenimiento (unidad TEXT PRIMARY KEY, ultimo_servicio_millas REAL, intervalo_millas REAL, fecha_servicio TEXT)''')
+        run_query('''CREATE TABLE IF NOT EXISTS notepad (id INTEGER PRIMARY KEY, contenido TEXT)''')
+        run_query("INSERT OR IGNORE INTO notepad (id, contenido) VALUES (1, '')")
+        
+        # Nuevas tablas para conductores, camiones y cajas separados:
+        run_query("CREATE TABLE IF NOT EXISTS choferes (nombre TEXT PRIMARY KEY, tipo TEXT DEFAULT 'TRANSFER')")
+        run_query("CREATE TABLE IF NOT EXISTS camiones (tracto TEXT PRIMARY KEY, placas TEXT)")
+        run_query("CREATE TABLE IF NOT EXISTS cajas (caja TEXT PRIMARY KEY)")
+        
+    if not check_col_exists("choferes", "tipo"): run_query("ALTER TABLE choferes ADD COLUMN tipo TEXT DEFAULT 'TRANSFER'")
+    run_query("UPDATE choferes SET tipo = 'B1' WHERE tipo = 'CARRETERO'")
+    
+    # Migrar datos existentes a las nuevas tablas si están vacías:
+    try:
+        if not run_query("SELECT count(*) FROM choferes")[0][0]:
+            run_query("INSERT OR IGNORE INTO choferes (nombre) SELECT DISTINCT operador FROM flota WHERE operador IS NOT NULL AND operador != ''")
+        if not run_query("SELECT count(*) FROM camiones")[0][0]:
+            run_query("INSERT OR IGNORE INTO camiones (tracto, placas) SELECT DISTINCT tracto, placas FROM flota WHERE tracto IS NOT NULL AND tracto != ''")
+        if not run_query("SELECT count(*) FROM cajas")[0][0]:
+            run_query("INSERT OR IGNORE INTO cajas (caja) SELECT DISTINCT caja FROM panel WHERE caja IS NOT NULL AND caja != '' AND caja != 'N/A'")
+    except:
+        pass
     
     if not check_col_exists("flota", "placas"): run_query("ALTER TABLE flota ADD COLUMN placas TEXT")
     if not check_col_exists("panel", "ups"): run_query("ALTER TABLE panel ADD COLUMN ups TEXT")
     if not check_col_exists("panel", "profepa"): run_query("ALTER TABLE panel ADD COLUMN profepa TEXT")
+    if not check_col_exists("panel", "hora"): run_query("ALTER TABLE panel ADD COLUMN hora TEXT")
+    if not check_col_exists("panel", "carta_porte"): run_query("ALTER TABLE panel ADD COLUMN carta_porte TEXT DEFAULT 'NO'")
+    if not check_col_exists("panel", "manifiesto"): run_query("ALTER TABLE panel ADD COLUMN manifiesto TEXT DEFAULT 'NO'")
+    if not check_col_exists("panel", "destino"): run_query("ALTER TABLE panel ADD COLUMN destino TEXT DEFAULT ''")
     
     if not run_query("SELECT count(*) FROM cat_vencimientos")[0][0]:
         for d in ["SEGURO MEX", "SEGURO USA", "PLACAS", "LICENCIA", "F.MECANICA", "VERIF. HUMO"]: 
@@ -176,7 +319,9 @@ def parse_cfdi_xml(file_obj, flota_map):
             "Placas Detectadas": "",
             "Total XML": total,
             "Moneda": moneda,
-            "Es Gasto": False
+            "Es Gasto": False,
+            "carta_porte": False,
+            "manifiesto": False
         }
 
         if "VIDRIO DECORATIVO" in nombre_receptor: row["Cliente"] = "VDO"
@@ -213,7 +358,7 @@ def parse_cfdi_xml(file_obj, flota_map):
                 auto = mercancias.find('cp31:Autotransporte', ns)
                 if auto:
                     vehiculo = auto.find('cp31:IdentificacionVehicular', ns)
-                    if vehiculo is not None:
+                    if vehiculo:
                         placa = vehiculo.get('PlacaVM', '')
                         row["Placas Detectadas"] = placa
                         if placa in flota_map: row["Camión"] = flota_map[placa]
@@ -230,42 +375,110 @@ def get_tc():
 def set_tc(valor): run_query("INSERT OR REPLACE INTO config (clave, valor) VALUES ('TC', ?)", (str(valor),))
 
 def cargar_dataframe(table, date_filter=None):
-    query = f"SELECT rowid, * FROM {table}" 
-    if date_filter:
-        query += " WHERE fecha = ? ORDER BY rowid DESC"
-        params = (date_filter,)
+    is_postgres = "postgres_url" in st.secrets and st.secrets["postgres_url"] and "[YOUR-PASSWORD]" not in st.secrets["postgres_url"]
+    
+    if is_postgres:
+        query = f"SELECT * FROM {table}"
+        if date_filter:
+            query += " WHERE fecha = %s ORDER BY rowid DESC"
+            params = (date_filter,)
+        else:
+            query += " ORDER BY fecha DESC, rowid DESC LIMIT 50"
+            params = ()
     else:
-        query += " ORDER BY fecha DESC, rowid DESC LIMIT 50"
-        params = ()
-        
-    conn = sqlite3.connect(DB_NAME)
+        query = f"SELECT rowid, * FROM {table}"
+        if date_filter:
+            query += " WHERE fecha = ? ORDER BY rowid DESC"
+            params = (date_filter,)
+        else:
+            query += " ORDER BY fecha DESC, rowid DESC LIMIT 50"
+            params = ()
+            
+    conn = get_connection()
     df = pd.read_sql_query(query, conn, params=params)
     conn.close()
     
     if 'fecha' in df.columns:
         df['fecha'] = pd.to_datetime(df['fecha'], errors='coerce')
         
+    if 'carta_porte' in df.columns:
+        df['carta_porte'] = df['carta_porte'].apply(lambda x: x == 'SI' or x is True)
+    if 'manifiesto' in df.columns:
+        df['manifiesto'] = df['manifiesto'].apply(lambda x: x == 'SI' or x is True)
+        
     return df
 
-def smart_save_camion(camion, chofer="", placas=""):
-    if not camion: return ""
-    clean_c = camion.strip().upper()
-    if clean_c.isdigit(): clean_c = f"F{clean_c}"
-    exists = run_query("SELECT 1 FROM flota WHERE tracto=?", (clean_c,))
-    if exists:
-        if chofer: run_query("UPDATE flota SET operador=? WHERE tracto=?", (chofer.upper(), clean_c))
-        if placas: run_query("UPDATE flota SET placas=? WHERE tracto=?", (placas.upper(), clean_c))
-    else:
-        run_query("INSERT INTO flota (tracto, operador, placas) VALUES (?, ?, ?)", (clean_c, chofer.upper(), placas.upper()))
+def smart_save_camion(camion, chofer="", placas="", tipo="TRANSFER"):
+    clean_c = ""
+    if camion:
+        clean_c = camion.strip().upper()
+        if clean_c.isdigit(): clean_c = f"F{clean_c}"
+        exists = run_query("SELECT 1 FROM camiones WHERE tracto=?", (clean_c,))
+        if exists:
+            if placas: run_query("UPDATE camiones SET placas=? WHERE tracto=?", (placas.upper(), clean_c))
+        else:
+            run_query("INSERT INTO camiones (tracto, placas) VALUES (?, ?)", (clean_c, placas.upper()))
+            
+    if chofer:
+        clean_o = chofer.strip().upper()
+        exists_o = run_query("SELECT 1 FROM choferes WHERE nombre=?", (clean_o,))
+        if exists_o:
+            run_query("UPDATE choferes SET tipo=? WHERE nombre=?", (tipo if tipo else 'TRANSFER', clean_o))
+        else:
+            run_query("INSERT INTO choferes (nombre, tipo) VALUES (?, ?)", (clean_o, tipo if tipo else 'TRANSFER'))
+            
     return clean_c
 
-def get_flota_list():
-    data = run_query("SELECT tracto FROM flota ORDER BY tracto ASC")
+def smart_save_caja(caja):
+    if caja:
+        clean_c = caja.strip().upper()
+        if clean_c != 'N/A' and clean_c != '':
+            exists = run_query("SELECT 1 FROM cajas WHERE caja=?", (clean_c,))
+            if not exists:
+                run_query("INSERT INTO cajas (caja) VALUES (?)", (clean_c,))
+            return clean_c
+    return ""
+
+def get_cajas_list():
+    data = run_query("SELECT caja FROM cajas ORDER BY caja ASC")
     return [row[0] for row in data]
 
-def get_flota_map_placas():
-    data = run_query("SELECT placas, tracto FROM flota WHERE placas IS NOT NULL AND placas != ''")
+def get_cajas_ocupados_hoy():
+    hoy_str = datetime.now().strftime("%Y-%m-%d")
+    data = run_query("SELECT DISTINCT caja FROM panel WHERE fecha = ?", (hoy_str,))
+    return {row[0].upper() for row in data if row[0]}
+
+def get_camiones_list():
+    data = run_query("SELECT tracto FROM camiones ORDER BY tracto ASC")
+    return [row[0] for row in data]
+
+def get_camiones_map_placas():
+    data = run_query("SELECT placas, tracto FROM camiones WHERE placas IS NOT NULL AND placas != ''")
     return {row[0]: row[1] for row in data}
+
+def get_choferes_list():
+    data = run_query("SELECT nombre FROM choferes ORDER BY nombre ASC")
+    return [row[0] for row in data]
+
+def get_ocupados_hoy():
+    hoy_str = datetime.now().strftime("%Y-%m-%d")
+    data = run_query("SELECT DISTINCT operador FROM panel WHERE fecha = ?", (hoy_str,))
+    return {row[0].upper() for row in data if row[0]}
+
+def get_camiones_ocupados_hoy():
+    hoy_str = datetime.now().strftime("%Y-%m-%d")
+    data = run_query("SELECT DISTINCT tracto FROM panel WHERE fecha = ?", (hoy_str,))
+    return {row[0].upper() for row in data if row[0]}
+
+def get_last_driver_for_truck(tracto):
+    data = run_query("SELECT operador FROM panel WHERE tracto = ? ORDER BY fecha DESC, hora DESC LIMIT 1", (tracto,))
+    return data[0][0] if data else ""
+
+def get_flota_list():
+    return get_camiones_list()
+
+def get_flota_map_placas():
+    return get_camiones_map_placas()
 
 def get_notepad_content():
     data = run_query("SELECT contenido FROM notepad WHERE id=1")
@@ -282,13 +495,17 @@ def generar_excel_perfecto(fecha_filtro):
     output = io.BytesIO()
     if not fecha_filtro: fecha_filtro = datetime.now().strftime("%Y-%m-%d")
     
-    df_panel = cargar_dataframe("panel", fecha_filtro).drop(columns=['rowid', 'ip_log', 'status_dia'], errors='ignore')
+    df_panel = cargar_dataframe("panel", fecha_filtro).drop(columns=['rowid', 'ip_log', 'status_dia'], errors='ignore').rename(columns={'operador': 'chofer', 'tracto': 'camion'})
     if 'fecha' in df_panel.columns: df_panel['fecha'] = df_panel['fecha'].dt.strftime('%Y-%m-%d')
+    if 'carta_porte' in df_panel.columns:
+        df_panel['carta_porte'] = df_panel['carta_porte'].map({True: 'SI', False: 'NO'})
+    if 'manifiesto' in df_panel.columns:
+        df_panel['manifiesto'] = df_panel['manifiesto'].map({True: 'SI', False: 'NO'})
         
-    df_gastos = cargar_dataframe("gastos", fecha_filtro).drop(columns=['rowid'], errors='ignore')
+    df_gastos = cargar_dataframe("gastos", fecha_filtro).drop(columns=['rowid'], errors='ignore').rename(columns={'operador': 'chofer', 'tracto': 'camion'})
     if 'fecha' in df_gastos.columns: df_gastos['fecha'] = df_gastos['fecha'].dt.strftime('%Y-%m-%d')
 
-    df_boletas = cargar_dataframe("boletas", fecha_filtro).drop(columns=['rowid'], errors='ignore')
+    df_boletas = cargar_dataframe("boletas", fecha_filtro).drop(columns=['rowid'], errors='ignore').rename(columns={'operador': 'chofer', 'tracto': 'camion'})
     if 'fecha' in df_boletas.columns: df_boletas['fecha'] = df_boletas['fecha'].dt.strftime('%Y-%m-%d')
     
     with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
@@ -297,15 +514,119 @@ def generar_excel_perfecto(fecha_filtro):
         df_boletas.to_excel(writer, sheet_name='BOLETAS', index=False)
     return output.getvalue()
 
+@st.dialog("🛠️ Registrar Mantenimiento")
+def popup_mantenimiento(unidad, millas_actuales):
+    st.markdown(f"### 🚛 Unidad: {unidad}")
+    st.info(f"📍 **Nuevo Base:** {millas_actuales:,.0f} millas")
+    if st.button("✅ Confirmar", type="primary"):
+        run_query("UPDATE mantenimiento SET ultimo_servicio_millas=?, fecha_servicio=? WHERE unidad=?", (millas_actuales, datetime.now().strftime("%Y-%m-%d"), unidad))
+        st.success("Registrado"); st.rerun()
+
+# --- 0. CHECK MODO TV DIRECTO ---
+if "tv" in st.query_params and st.query_params["tv"] == "true":
+    st.markdown("""
+        <style>
+        [data-testid="stHeader"] { display: none !important; }
+        .block-container {
+            padding-top: 1.5rem !important;
+            padding-bottom: 1.5rem !important;
+            padding-left: 2rem !important;
+            padding-right: 2rem !important;
+            max-width: 98% !important;
+        }
+        </style>
+        """, unsafe_allow_html=True)
+    
+    c_title, c_date, c_refresh = st.columns([5, 3, 2])
+    with c_title:
+        st.markdown("<h2 style='margin:0; padding:0; color:#e2e8f0;'>📺 OTD Freight <span style='color:#10b981; font-size:16px; font-weight:bold; animation: blink 1.5s infinite;'>● EN VIVO</span></h2><style>@keyframes blink { 0% { opacity: 0.3; } 50% { opacity: 1; } 100% { opacity: 0.3; } }</style>", unsafe_allow_html=True)
+    with c_date:
+        tv_fecha = st.date_input("📅 Fecha Proyectada", value=datetime.now(), key="tv_only_fecha_input")
+        tv_fecha_str = tv_fecha.strftime("%Y-%m-%d")
+    with c_refresh:
+        refresh_rate = st.selectbox("🔄 Auto-refresco", ["30 segundos", "1 minuto", "5 minutos", "Desactivado"], index=0, key="tv_only_refresh_rate")
+        refresh_seconds = 30
+        if refresh_rate == "1 minuto": refresh_seconds = 60
+        elif refresh_rate == "5 minutos": refresh_seconds = 300
+        elif refresh_rate == "Desactivado": refresh_seconds = None
+        
+    @st.fragment(run_every=refresh_seconds)
+    def render_tv_only_layout(fecha_filtro):
+        df_tv = cargar_dataframe("panel", fecha_filtro).rename(columns={'operador': 'chofer', 'tracto': 'camion'})
+        if not df_tv.empty:
+            st.markdown(
+                """
+                <div style="background: rgba(255, 255, 255, 0.05); color: #94a3b8; padding: 12px 18px; border-radius: 12px; display: flex; align-items: center; font-weight: bold; border: 1px solid rgba(255, 255, 255, 0.1); margin-bottom: 10px; font-size: 15px;">
+                    <div style="flex: 0.8;">HORA</div>
+                    <div style="flex: 1.5;">MOVIMIENTO</div>
+                    <div style="flex: 0.8;">CLIENTE</div>
+                    <div style="flex: 1.8;">FOLIO / FACTURA</div>
+                    <div style="flex: 2.5;">CHOFER</div>
+                    <div style="flex: 0.8;">CAMIÓN</div>
+                    <div style="flex: 0.8;">CAJA</div>
+                    <div style="flex: 2.2;">DESTINO</div>
+                    <div style="flex: 1.2; text-align: center;">DOCS</div>
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
+            
+            for idx, row in df_tv.iterrows():
+                mov = str(row['movimiento']).upper()
+                
+                if "EXPORTACION" in mov:
+                    bg_color, text_color, border_color = "rgba(59, 130, 246, 0.15)", "#93c5fd", "rgba(59, 130, 246, 0.35)"
+                elif "IMPORTACION" in mov:
+                    bg_color, text_color, border_color = "rgba(16, 185, 129, 0.15)", "#6ee7b7", "rgba(16, 185, 129, 0.35)"
+                elif "TARIMAS" in mov:
+                    bg_color, text_color, border_color = "rgba(245, 158, 11, 0.15)", "#fcd34d", "rgba(245, 158, 11, 0.35)"
+                else: # TRANSFER
+                    bg_color, text_color, border_color = "rgba(139, 92, 246, 0.15)", "#c084fc", "rgba(139, 92, 246, 0.35)"
+                
+                folio = str(row['folio_cp']) if row['folio_cp'] else ""
+                factura = str(row['factura']) if row['factura'] else ""
+                if folio and factura:
+                    folio_factura = f"{folio} / {factura}"
+                else:
+                    folio_factura = folio or factura or "-"
+                
+                cp_badge = "<span style='background: rgba(16, 185, 129, 0.25); border: 1px solid rgba(16, 185, 129, 0.45); padding: 2px 6px; border-radius: 4px; font-size: 11px; color:#6ee7b7; font-weight:bold; margin-right:4px;'>📄 CP</span>" if row['carta_porte'] else ""
+                man_badge = "<span style='background: rgba(16, 185, 129, 0.25); border: 1px solid rgba(16, 185, 129, 0.45); padding: 2px 6px; border-radius: 4px; font-size: 11px; color:#6ee7b7; font-weight:bold;'>📋 MAN</span>" if row['manifiesto'] else ""
+                docs_badges = f"{cp_badge} {man_badge}".strip() if (cp_badge or man_badge) else "<span style='color: #64748b; font-size:13px;'>-</span>"
+                
+                st.markdown(
+                    f"""
+                    <div style="background-color: {bg_color}; color: {text_color}; padding: 16px 20px; border-radius: 12px; border: 1px solid {border_color}; display: flex; align-items: center; min-height: 56px; margin-bottom: 10px; font-size: 16px;">
+                        <div style="flex: 0.8; font-weight: 500;">{row['hora']}</div>
+                        <div style="flex: 1.5; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px;">{mov}</div>
+                        <div style="flex: 0.8; font-weight: 600;">{row['cliente']}</div>
+                        <div style="flex: 1.8; font-family: monospace; font-size: 15px;">{folio_factura}</div>
+                        <div style="flex: 2.5; font-weight: 600; text-transform: uppercase;">{row['chofer']}</div>
+                        <div style="flex: 0.8; font-weight: bold;">{row['camion']}</div>
+                        <div style="flex: 0.8; font-weight: bold;">{row['caja']}</div>
+                        <div style="flex: 2.2; font-size: 15px;">{row['destino'] or ''}</div>
+                        <div style="flex: 1.2; display: flex; gap: 4px; justify-content: center; align-items: center;">{docs_badges}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True
+                )
+            st.caption(f"Última actualización automática: {datetime.now().strftime('%H:%M:%S')}")
+        else:
+            st.info(f"No hay registros de viajes para el {fecha_filtro}.")
+            
+    render_tv_only_layout(tv_fecha_str)
+    st.stop()
+
 # --- NAVBAR ---
 logo_b64 = get_image_base64(LOGO_FILE); logo_html = f'<img src="{logo_b64}" style="height:35px;">' if logo_b64 else "🚛 "
 st.markdown(f'<div class="top-nav"><div>{logo_html} OTD FREIGHT</div><div>{APP_VERSION}</div></div>', unsafe_allow_html=True)
 
 # --- NAVEGACION ---
-c1, c2, c3 = st.columns(3)
+c1, c2, c3, c4 = st.columns(4)
 if c1.button("🚛 OPERACIONES", use_container_width=True): st.session_state.menu_actual = "OPERACIONES"; st.rerun()
 if c2.button("🚨 VENCIMIENTOS", use_container_width=True): st.session_state.menu_actual = "VENCIMIENTOS"; st.rerun()
 if c3.button("🔧 MANTENIMIENTO", use_container_width=True): st.session_state.menu_actual = "MANTENIMIENTO"; st.rerun()
+if c4.button("📺 MODO TV", use_container_width=True): st.session_state.menu_actual = "MODO_TV"; st.rerun()
 
 # ==============================================================================
 # 6. MÓDULO OPERACIONES
@@ -332,42 +653,77 @@ if st.session_state.menu_actual == "OPERACIONES":
         st.write("") 
         excel_data = generar_excel_perfecto(fecha_str)
         st.download_button("📥 BAJAR EXCEL", data=excel_data, file_name=f"OTD_{fecha_str}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, type="primary")
+        
+        # Botón para abrir el Modo TV en una pestaña nueva
+        st.markdown(
+            """
+            <a href="?tv=true" target="_blank" style="text-decoration: none;">
+                <button style="width: 100%; padding: 10px; border-radius: 10px; font-weight: 600; background: linear-gradient(135deg, #1d4ed8 0%, #3b82f6 100%); color: white; border: none; cursor: pointer; margin-top: 8px;">
+                    📺 PROYECTAR EN TV
+                </button>
+            </a>
+            """,
+            unsafe_allow_html=True
+        )
 
-    tab1, tab_xml, tab2, tab3, tab4 = st.tabs(["📝 MANUAL", "📂 CARGA XML", "📊 DATA DEL DÍA (EDITABLE)", "📑 BOLETAS", "🚛 CAMIONES Y CHOFERES"])
+    tab1, tab_xml, tab2, tab3, tab4 = st.tabs(["📝 MANUAL", "📂 CARGA XML", "📊 DATA DEL DÍA (EDITABLE)", "📑 BOLETAS", "🚛 CHOFERES"])
     
     # ------------------ REGISTRO MANUAL ------------------
     with tab1:
         flota_dict = get_flota_dict()
         def aplicar_carga_rapida():
             sel = st.session_state.quick_op
-            if sel and sel in flota_dict:
-                st.session_state.k_camion = sel
-                st.session_state.k_chofer = flota_dict[sel]
+            if sel:
+                st.session_state.k_tracto = sel
+                last_driver = get_last_driver_for_truck(sel)
+                if last_driver:
+                    st.session_state.k_operador = last_driver
         
-        st.selectbox("⚡ Carga Rápida", options=[""] + list(flota_dict.keys()), key="quick_op", on_change=aplicar_carga_rapida)
+        st.selectbox("⚡ Carga Rápida", options=[""] + get_camiones_list(), key="quick_op", on_change=aplicar_carga_rapida)
         c_a, c_b = st.columns(2)
         with c_a: st.selectbox("Movimiento", ["EXPORTACION", "IMPORTACION", "RECOLECCION TARIMAS"], key="k_mov")
         with c_b: st.selectbox("Cliente", ["VDO", "Kwalu"], key="k_cli")
         st.radio("Estado", ["CARGADO", "VACIO", "MOSCO"], horizontal=True, key="k_est")
         
         c1, c2, c3 = st.columns(3)
-        op = c1.text_input("Chofer", key="k_chofer")
-        tr = c2.text_input("Camión", key="k_camion")
-        caj = c3.text_input("Caja", key="k_caja", disabled=(st.session_state.k_est == "MOSCO"))
+        op_list = get_choferes_list()
+        op = c1.selectbox("Chofer", options=[""] + op_list, key="k_operador")
+        tr = c2.selectbox("Camión", options=[""] + get_camiones_list(), key="k_tracto")
+        caj = c3.selectbox("Caja", options=[""] + get_cajas_list(), key="k_caja", disabled=(st.session_state.k_est == "MOSCO"))
         
         c4, c5, c6 = st.columns(3)
         fac = c4.text_input("Factura", key="k_factura")
         fol = c5.text_input("Carta Porte", key="k_folio")
         with c6: st.write(""); basc = st.checkbox("Báscula", key="k_bascula")
 
+        st.markdown("##### 📄 Documentación y Destino")
+        c7, c8, c_dest = st.columns([1, 1, 2])
+        with c7: st.write(""); cp_check = st.checkbox("Carta Porte", key="k_carta_porte")
+        with c8: st.write(""); man_check = st.checkbox("Manifiesto", key="k_manifiesto")
+        dest = c_dest.text_input("Destino", key="k_destino")
+
         if st.button("💾 REGISTRAR MANUAL", type="primary", use_container_width=True):
-            caj_final = "N/A" if st.session_state.k_est == "MOSCO" else caj.upper()
+            caj_final = "N/A" if st.session_state.k_est == "MOSCO" else (caj.upper() if caj else "")
             base = 55 if st.session_state.k_mov == "RECOLECCION TARIMAS" else (135 if st.session_state.k_cli=="VDO" else 100)
             moneda = "USD" if st.session_state.k_cli == "Kwalu" or st.session_state.k_mov == "RECOLECCION TARIMAS" else "MXN"
             if moneda == "MXN": total = (base * tc_val + (15*tc_val if basc else 0)) * 1.12
             else: total = base + (15 if basc else 0)
             
-            run_query("INSERT INTO panel VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (fecha_str, st.session_state.k_mov, st.session_state.k_cli, op.upper(), tr.upper(), caj_final, fac.upper(), fol.upper(), "SI" if basc else "NO", total, moneda, "MANUAL", "CONFIRMADO", "NO", "NO"))
+            hora_actual = datetime.now().strftime("%H:%M:%S")
+            cp_val = "SI" if st.session_state.k_carta_porte else "NO"
+            man_val = "SI" if st.session_state.k_manifiesto else "NO"
+            run_query("""
+                INSERT INTO panel (
+                    fecha, movimiento, cliente, operador, tracto, caja, 
+                    factura, folio_cp, bascula, costo_final, moneda, 
+                    ip_log, status_dia, ups, profepa, hora, carta_porte, manifiesto, destino
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """, (
+                fecha_str, st.session_state.k_mov, st.session_state.k_cli, 
+                op.upper(), tr.upper(), caj_final, fac.upper(), fol.upper(), 
+                "SI" if basc else "NO", total, moneda, "MANUAL", 
+                "CONFIRMADO", "NO", "NO", hora_actual, cp_val, man_val, dest.upper()
+            ))
             
             mon_g = "USD" if st.session_state.k_mov == "IMPORTACION" else "MXN"
             c_g = (19.25 if st.session_state.k_est=="CARGADO" else 13) if st.session_state.k_mov=="IMPORTACION" else (196 if st.session_state.k_est=="CARGADO" else 95)
@@ -376,6 +732,7 @@ if st.session_state.menu_actual == "OPERACIONES":
             mc = "TARIMAS" if st.session_state.k_mov=="RECOLECCION TARIMAS" else ("EXPO" if st.session_state.k_mov=="EXPORTACION" else ("IMPO" if st.session_state.k_mov=="IMPORTACION" else "VACIA"))
             run_query("INSERT INTO boletas VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (fecha_str, mc, f"{mc} {fac.upper()}", tr.upper(), caj_final, "", "", op.upper(), "", fol.upper(), "", ""))
             smart_save_camion(tr, op)
+            smart_save_caja(caj_final)
             st.toast("✅ Registrado Correctamente"); st.rerun()
 
     # ------------------ CARGA XML ------------------
@@ -397,12 +754,14 @@ if st.session_state.menu_actual == "OPERACIONES":
             if st.session_state.get("xml_cache"):
                 st.markdown("##### 📝 Revisión y Edición antes de Guardar")
                 df_xml = pd.DataFrame(st.session_state.xml_cache)
-                all_tractos = [""] + get_flota_list()
+                all_tractos = [""] + get_camiones_list()
                 
                 edited_xml = st.data_editor(
                     df_xml,
                     column_config={
                         "Camión": st.column_config.SelectboxColumn("Camión (Link)", options=all_tractos, required=True),
+                        "Chofer": st.column_config.SelectboxColumn("Chofer", options=[""] + get_choferes_list()),
+                        "Caja": st.column_config.SelectboxColumn("Caja", options=[""] + get_cajas_list()),
                         "Movimiento": st.column_config.SelectboxColumn("Movimiento", options=["IMPORTACION", "EXPORTACION", "RECOLECCION TARIMAS", "TRANSFER"]),
                         "Báscula": st.column_config.CheckboxColumn("⚖️ Báscula", default=False),
                         "UPS": st.column_config.CheckboxColumn("📦 UPS (Info)", default=False),
@@ -412,6 +771,8 @@ if st.session_state.menu_actual == "OPERACIONES":
                         "Factura": st.column_config.TextColumn("Factura (Manual)", required=True),
                         "Es Gasto": st.column_config.CheckboxColumn("Es Gasto", disabled=True),
                         "Fecha": st.column_config.TextColumn("Fecha XML", disabled=True),
+                        "carta_porte": st.column_config.CheckboxColumn("📄 Carta Porte", default=False),
+                        "manifiesto": st.column_config.CheckboxColumn("📋 Manifiesto", default=False),
                     },
                     hide_index=True, num_rows="fixed", use_container_width=True
                 )
@@ -421,6 +782,7 @@ if st.session_state.menu_actual == "OPERACIONES":
                 if col_save.button("💾 GUARDAR OPERACIONES", type="primary"):
                     c_ops, c_gas = 0, 0
                     fechas_afectadas = set()
+                    hora_actual = datetime.now().strftime("%H:%M:%S")
                     
                     for idx, row in edited_xml.iterrows():
                         fechas_afectadas.add(row['Fecha'])
@@ -439,12 +801,22 @@ if st.session_state.menu_actual == "OPERACIONES":
                             
                             moneda_db = "USD" if row['Cliente'] == "Kwalu" else "MXN"
                             
-                            run_query("INSERT INTO panel VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", 
-                                      (row['Fecha'], mov_final, row['Cliente'], row['Chofer'], 
-                                       row['Camión'], row['Caja'], row['Factura'], row['Folio CP'], 
-                                       "SI" if row['Báscula'] else "NO", costo_op, moneda_db, "XML-AUTO", "CONFIRMADO", 
-                                       "SI" if row['UPS'] else "NO",
-                                       "SI" if row['Profepa'] else "NO")) 
+                            cp_val = "SI" if row.get('carta_porte') else "NO"
+                            man_val = "SI" if row.get('manifiesto') else "NO"
+                            
+                            run_query("""
+                                INSERT INTO panel (
+                                    fecha, movimiento, cliente, operador, tracto, caja, 
+                                    factura, folio_cp, bascula, costo_final, moneda, 
+                                    ip_log, status_dia, ups, profepa, hora, carta_porte, manifiesto, destino
+                                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            """, (
+                                row['Fecha'], mov_final, row['Cliente'], row['Chofer'], 
+                                row['Camión'], row['Caja'], row['Factura'], row['Folio CP'], 
+                                "SI" if row['Báscula'] else "NO", costo_op, moneda_db, "XML-AUTO", "CONFIRMADO", 
+                                "SI" if row['UPS'] else "NO",
+                                "SI" if row['Profepa'] else "NO", hora_actual, cp_val, man_val, ""
+                            )) 
                             c_ops += 1
                             
                             mon_g = "USD" if row['Movimiento'] == "IMPORTACION" else "MXN"
@@ -454,6 +826,8 @@ if st.session_state.menu_actual == "OPERACIONES":
 
                         if row['Camión'] and row['Placas Detectadas']:
                             smart_save_camion(row['Camión'], row['Chofer'], row['Placas Detectadas'])
+                        if row.get('Caja'):
+                            smart_save_caja(row['Caja'])
 
                     st.session_state.xml_cache = []
                     st.balloons()
@@ -467,8 +841,11 @@ if st.session_state.menu_actual == "OPERACIONES":
 
     # ------------------ DATA DEL DIA (EDITABLE) ------------------
     with tab2:
-        c_filter, c_void = st.columns([1,3])
-        show_all = c_filter.checkbox("🔄 Ver Todo el Historial (Últimos 50)", value=False)
+        c_filter, c_view, c_void = st.columns([2, 2, 2])
+        with c_filter:
+            show_all = st.checkbox("🔄 Ver Todo el Historial (Últimos 50)", value=False)
+        with c_view:
+            vista_tipo = st.radio("👁️ Vista", ["🎴 Tarjetas", "📝 Tabla Editable"], horizontal=True, key="main_view_type_radio")
         
         if show_all:
             df_full = cargar_dataframe("panel", None).rename(columns={'operador': 'chofer', 'tracto': 'camion'})
@@ -478,61 +855,173 @@ if st.session_state.menu_actual == "OPERACIONES":
             st.caption(f"Mostrando registros del {fecha_str}")
 
         if not df_full.empty:
-            df_editor = df_full.drop(columns=['ip_log', 'status_dia'], errors='ignore')
+            if vista_tipo == "🎴 Tarjetas":
+                # Render Cabecera de Tarjetas
+                st.markdown(
+                    """
+                    <div style="background: rgba(255, 255, 255, 0.05); color: #94a3b8; padding: 10px 15px; border-radius: 10px; display: flex; align-items: center; font-weight: bold; border: 1px solid rgba(255, 255, 255, 0.1); margin-bottom: 8px; font-size: 13px;">
+                        <div style="flex: 1.2;">HORA / FECHA</div>
+                        <div style="flex: 1.5;">MOVIMIENTO</div>
+                        <div style="flex: 0.8;">CLIENTE</div>
+                        <div style="flex: 1.8;">FOLIO / FACTURA</div>
+                        <div style="flex: 2.2;">CHOFER</div>
+                        <div style="flex: 0.8;">CAMIÓN</div>
+                        <div style="flex: 0.8;">CAJA</div>
+                        <div style="flex: 2.2;">DESTINO</div>
+                        <div style="flex: 1.2; text-align: center;">DOCS</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True
+                )
+                
+                for idx, row in df_full.iterrows():
+                    mov = str(row['movimiento']).upper()
+                    
+                    # Asignar tema de color según el movimiento
+                    if "EXPORTACION" in mov:
+                        bg_color, text_color, border_color = "rgba(59, 130, 246, 0.12)", "#93c5fd", "rgba(59, 130, 246, 0.3)"
+                    elif "IMPORTACION" in mov:
+                        bg_color, text_color, border_color = "rgba(16, 185, 129, 0.12)", "#6ee7b7", "rgba(16, 185, 129, 0.3)"
+                    elif "TARIMAS" in mov:
+                        bg_color, text_color, border_color = "rgba(245, 158, 11, 0.12)", "#fcd34d", "rgba(245, 158, 11, 0.3)"
+                    else: # TRANSFER
+                        bg_color, text_color, border_color = "rgba(139, 92, 246, 0.12)", "#c084fc", "rgba(139, 92, 246, 0.3)"
+                    
+                    # Formatear fecha y hora
+                    time_str = str(row['hora'])
+                    if show_all and pd.notnull(row['fecha']):
+                        time_str = f"{row['fecha'].strftime('%m-%d')} {time_str}"
+                    
+                    # Combinar Folio y Factura
+                    folio = str(row['folio_cp']) if row['folio_cp'] else ""
+                    factura = str(row['factura']) if row['factura'] else ""
+                    if folio and factura:
+                        folio_factura = f"{folio} / {factura}"
+                    else:
+                        folio_factura = folio or factura or "-"
+                    
+                    # Badges de documentos
+                    cp_val = row.get('carta_porte', False)
+                    man_val = row.get('manifiesto', False)
+                    
+                    cp_badge = "<span style='background: rgba(16, 185, 129, 0.2); border: 1px solid rgba(16, 185, 129, 0.4); padding: 2px 5px; border-radius: 4px; font-size: 11px; color:#6ee7b7; font-weight:bold;'>📄 CP</span>" if cp_val else ""
+                    man_badge = "<span style='background: rgba(16, 185, 129, 0.2); border: 1px solid rgba(16, 185, 129, 0.4); padding: 2px 5px; border-radius: 4px; font-size: 11px; color:#6ee7b7; font-weight:bold;'>📋 MAN</span>" if man_val else ""
+                    docs_badges = f"{cp_badge} {man_badge}".strip() if (cp_badge or man_badge) else "<span style='color: #64748b; font-size:12px;'>-</span>"
+                    
+                    st.markdown(
+                        f"""
+                        <div style="background-color: {bg_color}; color: {text_color}; padding: 12px 15px; border-radius: 10px; border: 1px solid {border_color}; display: flex; align-items: center; min-height: 48px; margin-bottom: 8px; font-size: 14px;">
+                            <div style="flex: 1.2; font-weight: 500;">{time_str}</div>
+                            <div style="flex: 1.5; font-weight: bold; text-transform: uppercase;">{mov}</div>
+                            <div style="flex: 0.8; font-weight: 600;">{row['cliente']}</div>
+                            <div style="flex: 1.8; font-family: monospace; font-size: 13px;">{folio_factura}</div>
+                            <div style="flex: 2.2; font-weight: 600;">{row['chofer']}</div>
+                            <div style="flex: 0.8; font-weight: bold;">{row['camion']}</div>
+                            <div style="flex: 0.8; font-weight: bold;">{row['caja']}</div>
+                            <div style="flex: 2.2; font-size: 13px;">{row['destino'] or ''}</div>
+                            <div style="flex: 1.2; display: flex; gap: 4px; justify-content: center; align-items: center;">{docs_badges}</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
             
-            edited_df = st.data_editor(
-                df_editor,
-                column_config={
-                    "rowid": None, 
-                    "fecha": st.column_config.DateColumn("Fecha"),
-                    "movimiento": st.column_config.SelectboxColumn("Movimiento", options=["IMPORTACION", "EXPORTACION", "RECOLECCION TARIMAS", "TRANSFER"]),
-                    "costo_final": st.column_config.NumberColumn("Costo Final", format="$%.2f"),
-                    "bascula": st.column_config.SelectboxColumn("Báscula", options=["SI", "NO"]),
-                    "ups": st.column_config.SelectboxColumn("UPS", options=["SI", "NO"]),
-                    "profepa": st.column_config.SelectboxColumn("PROFEPA", options=["SI", "NO"]),
-                    "chofer": st.column_config.TextColumn("Chofer"),
-                    "camion": st.column_config.TextColumn("Camión"),
-                },
-                use_container_width=True,
-                num_rows="dynamic",
-                hide_index=True, 
-                key="data_editor_main"
-            )
-            
-            if st.button("💾 GUARDAR CAMBIOS TABLA", type="primary"):
-                conn = sqlite3.connect(DB_NAME)
-                c = conn.cursor()
-                try:
-                    for idx, row in edited_df.iterrows():
-                        rid = row['rowid']
-                        f_val = row['fecha']
-                        if isinstance(f_val, pd.Timestamp) or isinstance(f_val, date): f_val = str(f_val)
-                        
-                        c.execute("""
-                            UPDATE panel SET 
-                            fecha=?, movimiento=?, cliente=?, operador=?, tracto=?, caja=?, 
-                            factura=?, folio_cp=?, bascula=?, costo_final=?, moneda=?, ups=?, profepa=?
-                            WHERE rowid=?
-                        """, (
-                            f_val, row['movimiento'], row['cliente'], row['chofer'], 
-                            row['camion'], row['caja'], row['factura'], row['folio_cp'], 
-                            row['bascula'], row['costo_final'], row['moneda'], row.get('ups','NO'), row.get('profepa', 'NO'),
-                            rid
-                        ))
-                    conn.commit()
-                    st.success("✅ Datos actualizados correctamente.")
-                    time.sleep(1); st.rerun()
-                except Exception as e:
-                    st.error(f"Error al guardar: {e}")
-                finally:
-                    conn.close()
+            else: # Tabla Editable
+                df_editor = df_full.drop(columns=['ip_log', 'status_dia'], errors='ignore')
+                
+                # Reorder columns as requested by the user
+                ordered_cols = ['rowid', 'fecha', 'hora', 'movimiento', 'cliente', 'folio_cp', 'factura', 'bascula', 'costo_final', 'moneda', 'ups', 'profepa', 'carta_porte', 'manifiesto', 'chofer', 'camion', 'caja', 'destino']
+                ordered_cols = [c for c in ordered_cols if c in df_editor.columns]
+                df_editor = df_editor[ordered_cols]
+                
+                # Define column configurations with optimized compact widths
+                cols_options = {
+                    "fecha": ("Fecha", st.column_config.DateColumn("Fecha", width=85)),
+                    "hora": ("Hora", st.column_config.TextColumn("Hora", disabled=True, width=70)),
+                    "movimiento": ("Movimiento", st.column_config.SelectboxColumn("Movimiento", options=["IMPORTACION", "EXPORTACION", "RECOLECCION TARIMAS", "TRANSFER"], width=105)),
+                    "cliente": ("Cliente", st.column_config.TextColumn("Cliente", width=70)),
+                    "folio_cp": ("Folio", st.column_config.TextColumn("Folio", width=80)),
+                    "factura": ("Factura", st.column_config.TextColumn("Factura", width=80)),
+                    "bascula": ("Báscula", st.column_config.SelectboxColumn("Báscula", options=["SI", "NO"], width=65)),
+                    "costo_final": ("Costo Final", st.column_config.NumberColumn("Costo Final", format="$%.2f", width=85)),
+                    "moneda": ("Moneda", st.column_config.TextColumn("Moneda", width=65)),
+                    "ups": ("UPS", st.column_config.SelectboxColumn("UPS", options=["SI", "NO"], width=55)),
+                    "profepa": ("PROFEPA", st.column_config.SelectboxColumn("PROFEPA", options=["SI", "NO"], width=55)),
+                    "carta_porte": ("📄 CP", st.column_config.CheckboxColumn("📄 CP", default=False, width=50)),
+                    "manifiesto": ("📋 Man", st.column_config.CheckboxColumn("📋 Man", default=False, width=50)),
+                    "chofer": ("Chofer", st.column_config.SelectboxColumn("Chofer", options=[""] + get_choferes_list(), width=140)),
+                    "camion": ("Camión", st.column_config.SelectboxColumn("Camión", options=[""] + get_camiones_list(), width=65)),
+                    "caja": ("Caja", st.column_config.SelectboxColumn("Caja", options=[""] + get_cajas_list(), width=65)),
+                    "destino": ("Destino", st.column_config.TextColumn("Destino", width=120)),
+                }
+                
+                c_tv, c_cols = st.columns([1, 2])
+                with c_tv:
+                    ajustar_tv = st.checkbox("📺 Ajustar para Proyección / TV (Ocultar secundarias)", value=False)
+                
+                cols_default = list(cols_options.keys())
+                if ajustar_tv:
+                    # Ocultar columnas secundarias para que quepa perfectamente
+                    cols_default = [c for c in cols_default if c not in ["ups", "profepa", "bascula", "moneda", "carta_porte", "manifiesto"]]
+                    
+                with c_cols:
+                    cols_to_show = st.multiselect(
+                        "👁️ Seleccionar Columnas a Mostrar",
+                        options=list(cols_options.keys()),
+                        default=cols_default,
+                        format_func=lambda x: cols_options[x][0]
+                    )
+                
+                # Build column config mapping based on selections
+                config_dict = {"rowid": None}
+                for col_name, (label, col_obj) in cols_options.items():
+                    if col_name in cols_to_show:
+                        config_dict[col_name] = col_obj
+                    else:
+                        config_dict[col_name] = None
+                
+                edited_df = st.data_editor(
+                    df_editor,
+                    column_config=config_dict,
+                    use_container_width=True,
+                    num_rows="dynamic",
+                    hide_index=True, 
+                    key="data_editor_main"
+                )
+                
+                if st.button("💾 GUARDAR CAMBIOS TABLA", type="primary"):
+                    try:
+                        for idx, row in edited_df.iterrows():
+                            rid = row['rowid']
+                            f_val = row['fecha']
+                            if isinstance(f_val, pd.Timestamp) or isinstance(f_val, date): f_val = str(f_val)
+                            
+                            run_query("""
+                                UPDATE panel SET 
+                                fecha=?, movimiento=?, cliente=?, operador=?, tracto=?, caja=?, 
+                                factura=?, folio_cp=?, bascula=?, costo_final=?, moneda=?, ups=?, profepa=?, hora=?, carta_porte=?, manifiesto=?, destino=?
+                                WHERE rowid=?
+                            """, (
+                                f_val, row['movimiento'], row['cliente'], row['chofer'], 
+                                row['camion'], row['caja'], row['factura'], row['folio_cp'],  
+                                row['bascula'], row['costo_final'], row['moneda'], row.get('ups','NO'), row.get('profepa', 'NO'),
+                                row.get('hora', ''),
+                                "SI" if row.get('carta_porte') else "NO",
+                                "SI" if row.get('manifiesto') else "NO",
+                                row.get('destino', ''),
+                                rid
+                            ))
+                        st.success("✅ Datos actualizados correctamente.")
+                        time.sleep(1); st.rerun()
+                    except Exception as e:
+                        st.error(f"Error al guardar: {e}")
             
             st.markdown("---")
             if st.checkbox("🗑️ Habilitar Borrado"):
                 ids_disponibles = df_full['rowid'].tolist()
                 id_borrar = st.selectbox("Seleccionar ID para eliminar definitivamente:", ids_disponibles)
                 
-                if st.button(f"CONFIRMAR BORRADO DEL ID {id_borrar}", type="secondary"):
+                st.warning(f"⚠️ ¿Estás seguro de que deseas eliminar definitivamente el registro con ID {id_borrar}?")
+                if st.button("CONFIRMAR BORRADO", type="secondary", key="btn_confirmar_borrado_panel"):
                     try:
                         rec = run_query(f"SELECT factura, fecha FROM panel WHERE rowid={id_borrar}")
                         if rec:
@@ -550,38 +1039,364 @@ if st.session_state.menu_actual == "OPERACIONES":
 
     # ------------------ BOLETAS ------------------
     with tab3:
-        edited_df = st.data_editor(cargar_dataframe("boletas", fecha_str), key="edit_bol", num_rows="dynamic", use_container_width=True)
-        if st.button("💾 ACTUALIZAR BOLETAS", use_container_width=True):
-            run_query("DELETE FROM boletas WHERE fecha=?", (fecha_str,))
-            conn = sqlite3.connect(DB_NAME); c=conn.cursor()
-            for row in edited_df.itertuples(index=False): 
-                vals = row[1:] 
-                f_val = vals[0]
-                if isinstance(f_val, pd.Timestamp) or isinstance(f_val, date): f_val = str(f_val.date())
-                final_vals = (f_val,) + vals[1:]
-                c.execute("INSERT INTO boletas VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", final_vals)
-            conn.commit(); conn.close(); st.success("Boletas Actualizadas"); st.rerun()
-
-    # ------------------ CAMIONES Y CHOFERES ------------------
-    with tab4:
-        st.markdown("##### 🚛 Gestión de Camiones y Choferes")
-        c_add, c_del = st.columns([1, 1])
-        with c_add:
-            val_t = st.text_input("Camión (ID)", key="f_new_tracto")
-            val_o = st.text_input("Chofer", key="f_new_oper")
-            val_p = st.text_input("Placas (Para XML)", key="f_new_placas")
-            if st.button("💾 AGREGAR A FLOTA"):
-                if val_t:
-                    smart_save_camion(val_t, val_o, val_p)
-                    st.success(f"Unidad guardada.")
-        with c_del:
-            to_del = st.selectbox("Seleccionar unidad:", [""] + get_flota_list())
-            if st.button("🗑️ ELIMINAR UNIDAD"):
-                if to_del:
-                    run_query("DELETE FROM flota WHERE tracto=?", (to_del,))
-                    st.success(f"Eliminado: {to_del}"); st.rerun()
+        vista_boletas = st.radio("👁️ Vista", ["🎴 Tarjetas", "📝 Tabla Editable"], horizontal=True, key="vista_boletas_radio")
+        df_boletas = cargar_dataframe("boletas", fecha_str)
         
-        st.dataframe(pd.read_sql_query("SELECT * FROM flota", sqlite3.connect(DB_NAME)), use_container_width=True)
+        if not df_boletas.empty:
+            if vista_boletas == "🎴 Tarjetas":
+                st.markdown(
+                    """
+                    <div style="background: rgba(255, 255, 255, 0.05); color: #94a3b8; padding: 10px 15px; border-radius: 10px; display: flex; align-items: center; font-weight: bold; border: 1px solid rgba(255, 255, 255, 0.1); margin-bottom: 8px; font-size: 13px;">
+                        <div style="flex: 1.2;">MOVIMIENTO</div>
+                        <div style="flex: 2.2;">DESCRIPCIÓN</div>
+                        <div style="flex: 1.5;">CAMIÓN / CAJA</div>
+                        <div style="flex: 2.2;">CHOFER</div>
+                        <div style="flex: 1.5;">FOLIO CP</div>
+                        <div style="flex: 1.5;">BOLETA</div>
+                        <div style="flex: 1.2;">COBRO</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True
+                )
+                
+                for idx, row in df_boletas.iterrows():
+                    mov = str(row['movimiento']).upper()
+                    
+                    if "EXPO" in mov:
+                        bg_color, text_color, border_color = "rgba(59, 130, 246, 0.12)", "#93c5fd", "rgba(59, 130, 246, 0.3)"
+                    elif "IMPO" in mov:
+                        bg_color, text_color, border_color = "rgba(16, 185, 129, 0.12)", "#6ee7b7", "rgba(16, 185, 129, 0.3)"
+                    elif "TARIMAS" in mov:
+                        bg_color, text_color, border_color = "rgba(245, 158, 11, 0.12)", "#fcd34d", "rgba(245, 158, 11, 0.3)"
+                    else:
+                        bg_color, text_color, border_color = "rgba(139, 92, 246, 0.12)", "#c084fc", "rgba(139, 92, 246, 0.3)"
+                    
+                    tracto_caja = f"{row['tracto'] or ''} / {row['caja'] or ''}"
+                    if tracto_caja == " / ": tracto_caja = "-"
+                    
+                    st.markdown(
+                        f"""
+                        <div style="background-color: {bg_color}; color: {text_color}; padding: 12px 15px; border-radius: 10px; border: 1px solid {border_color}; display: flex; align-items: center; min-height: 44px; margin-bottom: 8px; font-size: 14px;">
+                            <div style="flex: 1.2; font-weight: bold;">{mov}</div>
+                            <div style="flex: 2.2; font-weight: 500;">{row['descripcion'] or ''}</div>
+                            <div style="flex: 1.5; font-weight: 600;">{tracto_caja}</div>
+                            <div style="flex: 2.2; font-weight: 600;">{row['operador'] or ''}</div>
+                            <div style="flex: 1.5; font-family: monospace;">{row['folio_cp'] or ''}</div>
+                            <div style="flex: 1.5;">{row['boleta'] or ''}</div>
+                            <div style="flex: 1.2; font-weight: bold;">{row['cobro'] or ''}</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
+            else: # Tabla Editable
+                edited_df = st.data_editor(df_boletas.drop(columns=['rowid'], errors='ignore'), key="edit_bol", num_rows="dynamic", use_container_width=True)
+                if st.button("💾 ACTUALIZAR BOLETAS", use_container_width=True):
+                    run_query("DELETE FROM boletas WHERE fecha=?", (fecha_str,))
+                    for row in edited_df.itertuples(index=False): 
+                        vals = row[1:] 
+                        f_val = vals[0]
+                        if isinstance(f_val, pd.Timestamp) or isinstance(f_val, date): f_val = str(f_val.date())
+                        final_vals = (f_val,) + vals[1:]
+                        run_query("INSERT INTO boletas (fecha, movimiento, descripcion, tracto, caja, d_caja, yarda, operador, sellos, folio_cp, boleta, cobro) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", final_vals)
+                    st.success("Boletas Actualizadas"); st.rerun()
+        else:
+            st.info("No hay boletas registradas para esta fecha.")
+
+    # ------------------ FLOTA / CHOFERES ------------------
+    with tab4:
+        st.markdown("### 🚛 Gestión de Choferes, Camiones y Cajas")
+        
+        vista_flota = st.radio("👁️ Vista General", ["🎴 Vista de Tarjetas", "📝 Editar Tablas"], horizontal=True, key="vista_flota_global")
+        st.markdown("<br>", unsafe_allow_html=True)
+        
+        col_chof, col_cam, col_caj = st.columns(3)
+        
+        with col_chof:
+            st.markdown("#### 👤 Gestión de Choferes")
+            c_add_ch, c_new_ch_type = st.columns(2)
+            with c_add_ch:
+                val_o = st.text_input("Chofer (Nombre)", key="new_chof_name")
+            with c_new_ch_type:
+                val_tipo = st.selectbox("Tipo de Chofer", ["TRANSFER", "B1", "LOCAL"], key="new_chof_type")
+                
+            if st.button("💾 AGREGAR CHOFER"):
+                if val_o:
+                    smart_save_camion(camion="", chofer=val_o, tipo=val_tipo)
+                    st.success(f"Chofer guardado.")
+                    st.rerun()
+            
+            conn_chof = get_connection()
+            df_choferes = pd.read_sql_query("SELECT nombre, tipo FROM choferes ORDER BY nombre ASC", conn_chof)
+            conn_chof.close()
+            ocupados = get_ocupados_hoy()
+            if df_choferes.empty:
+                df_choferes = pd.DataFrame(columns=['nombre', 'tipo'])
+                
+            df_choferes['Estado'] = df_choferes['nombre'].apply(
+                lambda x: "🔴 EN VIAJE" if x and x.upper() in ocupados else "🟢 DISPONIBLE"
+            )
+            
+            if vista_flota == "🎴 Vista de Tarjetas":
+                st.markdown("##### 🎴 Disponibilidad de Choferes")
+                st.markdown(
+                    """
+                    <div style="background: rgba(255, 255, 255, 0.05); color: #94a3b8; padding: 8px 12px; border-radius: 8px; display: flex; align-items: center; font-weight: bold; border: 1px solid rgba(255, 255, 255, 0.08); margin-bottom: 6px; font-size: 12px;">
+                        <div style="flex: 2;">CHOFER</div>
+                        <div style="flex: 1;">TIPO</div>
+                        <div style="flex: 1.2; text-align: right;">ESTADO</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True
+                )
+                
+                for idx, row in df_choferes.iterrows():
+                    estado = row['Estado']
+                    if "DISPONIBLE" in estado:
+                        bg, txt, border = "rgba(16, 185, 129, 0.08)", "#6ee7b7", "rgba(16, 185, 129, 0.2)"
+                        badge = "<span style='color: #10b981; font-weight: bold;'>● DISPO</span>"
+                    else:
+                        bg, txt, border = "rgba(239, 68, 68, 0.08)", "#fca5a5", "rgba(239, 68, 68, 0.2)"
+                        badge = "<span style='color: #ef4444; font-weight: bold;'>● VIAJE</span>"
+                    
+                    st.markdown(
+                        f"""
+                        <div style="background-color: {bg}; color: {txt}; padding: 8px 12px; border-radius: 8px; border: 1px solid {border}; display: flex; align-items: center; min-height: 38px; margin-bottom: 6px; font-size: 13px;">
+                            <div style="flex: 2; font-weight: 600; text-transform: uppercase;">{row['nombre']}</div>
+                            <div style="flex: 1; font-weight: bold; font-size: 11px; opacity: 0.85;">{row['tipo']}</div>
+                            <div style="flex: 1.2; text-align: right; font-size: 11px;">{badge}</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
+            else:
+                st.markdown("##### 📝 Editar Choferes de Forma Manual")
+                df_choferes_renamed = df_choferes.rename(columns={
+                    'nombre': 'Chofer',
+                    'tipo': 'Tipo',
+                    'Estado': 'Estado Actual'
+                })
+                
+                edited_choferes = st.data_editor(
+                    df_choferes_renamed,
+                    column_config={
+                        "Chofer": st.column_config.TextColumn("Chofer", required=True),
+                        "Tipo": st.column_config.SelectboxColumn("Tipo", options=["TRANSFER", "B1", "LOCAL"], required=True),
+                        "Estado Actual": st.column_config.TextColumn("Estado Actual", disabled=True)
+                    },
+                    use_container_width=True,
+                    num_rows="dynamic",
+                    hide_index=True,
+                    key="choferes_editor"
+                )
+                
+                # Auto-save changes in drivers table
+                orig_compare = df_choferes_renamed[['Chofer', 'Tipo']].copy()
+                orig_compare['Chofer'] = orig_compare['Chofer'].fillna('').str.strip().str.upper()
+                orig_compare['Tipo'] = orig_compare['Tipo'].fillna('TRANSFER').str.strip().str.upper()
+                
+                edited_compare = edited_choferes[['Chofer', 'Tipo']].copy()
+                edited_compare['Chofer'] = edited_compare['Chofer'].fillna('').str.strip().str.upper()
+                edited_compare['Tipo'] = edited_compare['Tipo'].fillna('TRANSFER').str.strip().str.upper()
+                edited_compare = edited_compare[edited_compare['Chofer'] != '']
+                
+                if not orig_compare.equals(edited_compare):
+                    try:
+                        run_query("DELETE FROM choferes")
+                        for idx, row in edited_compare.iterrows():
+                            run_query("INSERT OR IGNORE INTO choferes (nombre, tipo) VALUES (?, ?)", (row['Chofer'], row['Tipo']))
+                        st.toast("✅ Cambios en choferes guardados.")
+                        time.sleep(0.5)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Error al guardar choferes: {e}")
+                    
+        with col_cam:
+            st.markdown("#### 🚛 Gestión de Camiones")
+            c_add_cam, c_new_cam_pl = st.columns(2)
+            with c_add_cam:
+                val_t = st.text_input("Camión (Número)", key="new_cam_id")
+            with c_new_cam_pl:
+                val_p = st.text_input("Placas (Patente)", key="new_cam_placas")
+                
+            if st.button("💾 AGREGAR CAMIÓN"):
+                if val_t:
+                    smart_save_camion(camion=val_t, placas=val_p)
+                    st.success(f"Camión guardado.")
+                    st.rerun()
+            
+            conn_cam = get_connection()
+            df_camiones = pd.read_sql_query("SELECT tracto, placas FROM camiones ORDER BY tracto ASC", conn_cam)
+            conn_cam.close()
+            camiones_ocupados = get_camiones_ocupados_hoy()
+            if df_camiones.empty:
+                df_camiones = pd.DataFrame(columns=['tracto', 'placas'])
+                
+            df_camiones['Estado'] = df_camiones['tracto'].apply(
+                lambda x: "🔴 EN VIAJE" if x and x.upper() in camiones_ocupados else "🟢 DISPONIBLE"
+            )
+            
+            if vista_flota == "🎴 Vista de Tarjetas":
+                st.markdown("##### 🎴 Disponibilidad de Camiones")
+                st.markdown(
+                    """
+                    <div style="background: rgba(255, 255, 255, 0.05); color: #94a3b8; padding: 8px 12px; border-radius: 8px; display: flex; align-items: center; font-weight: bold; border: 1px solid rgba(255, 255, 255, 0.08); margin-bottom: 6px; font-size: 12px;">
+                        <div style="flex: 1;">CAMIÓN</div>
+                        <div style="flex: 2;">PLACAS</div>
+                        <div style="flex: 1.2; text-align: right;">ESTADO</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True
+                )
+                
+                for idx, row in df_camiones.iterrows():
+                    estado = row['Estado']
+                    if "DISPONIBLE" in estado:
+                        bg, txt, border = "rgba(16, 185, 129, 0.08)", "#6ee7b7", "rgba(16, 185, 129, 0.2)"
+                        badge = "<span style='color: #10b981; font-weight: bold;'>● DISPO</span>"
+                    else:
+                        bg, txt, border = "rgba(239, 68, 68, 0.08)", "#fca5a5", "rgba(239, 68, 68, 0.2)"
+                        badge = "<span style='color: #ef4444; font-weight: bold;'>● VIAJE</span>"
+                    
+                    st.markdown(
+                        f"""
+                        <div style="background-color: {bg}; color: {txt}; padding: 8px 12px; border-radius: 8px; border: 1px solid {border}; display: flex; align-items: center; min-height: 38px; margin-bottom: 6px; font-size: 13px;">
+                            <div style="flex: 1; font-weight: bold; text-transform: uppercase;">{row['tracto']}</div>
+                            <div style="flex: 2; font-family: monospace; font-size: 11px;">{row['placas'] or ''}</div>
+                            <div style="flex: 1.2; text-align: right; font-size: 11px;">{badge}</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
+            else:
+                st.markdown("##### 📝 Editar Camiones de Forma Manual")
+                df_camiones_renamed = df_camiones.rename(columns={
+                    'tracto': 'Camión',
+                    'placas': 'Placas',
+                    'Estado': 'Estado Actual'
+                })
+                
+                edited_camiones = st.data_editor(
+                    df_camiones_renamed,
+                    column_config={
+                        "Camión": st.column_config.TextColumn("Camión", required=True),
+                        "Placas": st.column_config.TextColumn("Placas"),
+                        "Estado Actual": st.column_config.TextColumn("Estado Actual", disabled=True)
+                    },
+                    use_container_width=True,
+                    num_rows="dynamic",
+                    hide_index=True,
+                    key="camiones_editor"
+                )
+                
+                # Auto-save changes in trucks table
+                orig_compare = df_camiones_renamed[['Camión', 'Placas']].copy()
+                orig_compare['Camión'] = orig_compare['Camión'].fillna('').str.strip().str.upper()
+                orig_compare['Placas'] = orig_compare['Placas'].fillna('').str.strip().str.upper()
+                
+                edited_compare = edited_camiones[['Camión', 'Placas']].copy()
+                edited_compare['Camión'] = edited_compare['Camión'].fillna('').str.strip().str.upper()
+                edited_compare['Placas'] = edited_compare['Placas'].fillna('').str.strip().str.upper()
+                edited_compare = edited_compare[edited_compare['Camión'] != '']
+                
+                if not orig_compare.equals(edited_compare):
+                    try:
+                        run_query("DELETE FROM camiones")
+                        for idx, row in edited_compare.iterrows():
+                            run_query("INSERT OR IGNORE INTO camiones (tracto, placas) VALUES (?, ?)", (row['Camión'], row['Placas']))
+                        st.toast("✅ Cambios en camiones guardados.")
+                        time.sleep(0.5)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Error al guardar camiones: {e}")
+                    
+        with col_caj:
+            st.markdown("#### 📦 Gestión de Cajas")
+            val_c = st.text_input("Caja (Número)", key="new_caja_id")
+            
+            if st.button("💾 AGREGAR CAJA"):
+                if val_c:
+                    smart_save_caja(val_c)
+                    st.success(f"Caja guardada.")
+                    st.rerun()
+            
+            conn_caj = get_connection()
+            df_cajas = pd.read_sql_query("SELECT caja FROM cajas ORDER BY caja ASC", conn_caj)
+            conn_caj.close()
+            cajas_ocupadas = get_cajas_ocupados_hoy()
+            if df_cajas.empty:
+                df_cajas = pd.DataFrame(columns=['caja'])
+                
+            df_cajas['Estado'] = df_cajas['caja'].apply(
+                lambda x: "🔴 EN VIAJE" if x and x.upper() in cajas_ocupadas else "🟢 DISPONIBLE"
+            )
+            
+            if vista_flota == "🎴 Vista de Tarjetas":
+                st.markdown("##### 🎴 Disponibilidad de Cajas")
+                st.markdown(
+                    """
+                    <div style="background: rgba(255, 255, 255, 0.05); color: #94a3b8; padding: 8px 12px; border-radius: 8px; display: flex; align-items: center; font-weight: bold; border: 1px solid rgba(255, 255, 255, 0.08); margin-bottom: 6px; font-size: 12px;">
+                        <div style="flex: 2.2;">CAJA</div>
+                        <div style="flex: 1.8; text-align: right;">ESTADO</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True
+                )
+                
+                for idx, row in df_cajas.iterrows():
+                    estado = row['Estado']
+                    if "DISPONIBLE" in estado:
+                        bg, txt, border = "rgba(16, 185, 129, 0.08)", "#6ee7b7", "rgba(16, 185, 129, 0.2)"
+                        badge = "<span style='color: #10b981; font-weight: bold;'>● DISPO</span>"
+                    else:
+                        bg, txt, border = "rgba(239, 68, 68, 0.08)", "#fca5a5", "rgba(239, 68, 68, 0.2)"
+                        badge = "<span style='color: #ef4444; font-weight: bold;'>● VIAJE</span>"
+                    
+                    st.markdown(
+                        f"""
+                        <div style="background-color: {bg}; color: {txt}; padding: 8px 12px; border-radius: 8px; border: 1px solid {border}; display: flex; align-items: center; min-height: 38px; margin-bottom: 6px; font-size: 13px;">
+                            <div style="flex: 2.2; font-weight: bold; text-transform: uppercase;">{row['caja']}</div>
+                            <div style="flex: 1.8; text-align: right; font-size: 11px;">{badge}</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
+            else:
+                st.markdown("##### 📝 Editar Cajas de Forma Manual")
+                df_cajas_renamed = df_cajas.rename(columns={
+                    'caja': 'Caja',
+                    'Estado': 'Estado Actual'
+                })
+                
+                edited_cajas = st.data_editor(
+                    df_cajas_renamed,
+                    column_config={
+                        "Caja": st.column_config.TextColumn("Caja", required=True),
+                        "Estado Actual": st.column_config.TextColumn("Estado Actual", disabled=True)
+                    },
+                    use_container_width=True,
+                    num_rows="dynamic",
+                    hide_index=True,
+                    key="cajas_editor"
+                )
+                
+                # Auto-save changes in cajas table
+                orig_compare = df_cajas_renamed[['Caja']].copy()
+                orig_compare['Caja'] = orig_compare['Caja'].fillna('').str.strip().str.upper()
+                
+                edited_compare = edited_cajas[['Caja']].copy()
+                edited_compare['Caja'] = edited_compare['Caja'].fillna('').str.strip().str.upper()
+                edited_compare = edited_compare[edited_compare['Caja'] != '']
+                
+                if not orig_compare.equals(edited_compare):
+                    try:
+                        run_query("DELETE FROM cajas")
+                        for idx, row in edited_compare.iterrows():
+                            run_query("INSERT OR IGNORE INTO cajas (caja) VALUES (?)", (row['Caja'],))
+                        st.toast("✅ Cambios en cajas guardados.")
+                        time.sleep(0.5)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Error al guardar cajas: {e}")
 
 # ==============================================================================
 # 7. MÓDULO VENCIMIENTOS
@@ -589,14 +1404,14 @@ if st.session_state.menu_actual == "OPERACIONES":
 if st.session_state.menu_actual == "VENCIMIENTOS":
     st.markdown("### 🚨 Gestión de Vencimientos")
     
-    tab_reg, tab_cat = st.tabs(["1. REGISTROS", "2. EDITAR CATEGORÍAS"])
+    tab_reg, tab_cat, tab_hist = st.tabs(["1. REGISTROS", "2. EDITAR CATEGORÍAS", "3. HISTORIAL DE COMPLETADOS"])
     
     with tab_reg:
         with st.container():
             st.markdown("#### 🔍 Filtros")
             c_f1, c_f2, c_f3 = st.columns(3)
             
-            all_units = [""] + get_flota_list()
+            all_units = [""] + get_camiones_list()
             f_uni = c_f1.selectbox("Unidad", all_units, key="venc_filter_uni")
             f_cat = c_f2.multiselect("Documento", [r[0] for r in run_query("SELECT tipo FROM cat_vencimientos")], key="venc_filter_doc")
             
@@ -608,7 +1423,7 @@ if st.session_state.menu_actual == "VENCIMIENTOS":
         
         with col_reg:
             st.markdown("#### ➕ Nuevo Registro")
-            v_uni = st.selectbox("Unidad", [""] + get_flota_list(), key="venc_new_uni")
+            v_uni = st.selectbox("Unidad", [""] + get_camiones_list(), key="venc_new_uni")
             v_tipo = st.selectbox("Documento", [r[0] for r in run_query("SELECT tipo FROM cat_vencimientos ORDER BY tipo")], key="venc_new_doc")
             
             c_mes, c_anio = st.columns(2)
@@ -661,41 +1476,91 @@ if st.session_state.menu_actual == "VENCIMIENTOS":
             
             if f_mes != "TODOS":
                 mes_num = f"{meses_filter.index(f_mes):02d}"
-                query += " AND strftime('%m', fecha_venc) = ?"
+                query += " AND substr(fecha_venc, 6, 2) = ?"
                 params.append(mes_num)
             
             query += " ORDER BY fecha_venc ASC"
             
-            conn = sqlite3.connect(DB_NAME)
+            is_postgres = "postgres_url" in st.secrets and st.secrets["postgres_url"] and "[YOUR-PASSWORD]" not in st.secrets["postgres_url"]
+            if is_postgres:
+                query = query.replace("?", "%s")
+            conn = get_connection()
             df_v = pd.read_sql_query(query, conn, params=params)
             conn.close()
             
             if not df_v.empty:
                 df_v['FECHA VENC'] = pd.to_datetime(df_v['FECHA VENC'])
                 
-                def get_color(row):
+                # Render Table Headers
+                h_col1, h_col2 = st.columns([5, 1])
+                with h_col1:
+                    st.markdown(
+                        """
+                        <div style="background: rgba(255, 255, 255, 0.05); color: #94a3b8; padding: 10px 15px; border-radius: 10px; display: flex; align-items: center; font-weight: bold; border: 1px solid rgba(255, 255, 255, 0.1); margin-bottom: 8px;">
+                            <div style="flex: 1;">UNIDAD</div>
+                            <div style="flex: 2;">DOCUMENTO</div>
+                            <div style="flex: 2;">MES</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
+                with h_col2:
+                    st.markdown('<div style="text-align: center; color: #94a3b8; font-weight: bold; padding: 10px 0; font-size: 14px;">ACCIÓN</div>', unsafe_allow_html=True)
+                
+                # Render Row by Row
+                meses_es = {1:"ENERO", 2:"FEBRERO", 3:"MARZO", 4:"ABRIL", 5:"MAYO", 6:"JUNIO", 7:"JULIO", 8:"AGOSTO", 9:"SEPTIEMBRE", 10:"OCTUBRE", 11:"NOVIEMBRE", 12:"DICIEMBRE"}
+                
+                for idx, row in df_v.iterrows():
                     venc = row['FECHA VENC']
+                    # Calculate style
                     hoy = datetime.now()
                     meses_venc = venc.year * 12 + venc.month
                     meses_hoy = hoy.year * 12 + hoy.month
                     diff = meses_venc - meses_hoy
                     
-                    if diff < 0: return 'background-color: #ffcccc; color: #8B0000; font-weight: bold'
-                    if diff == 0: return 'background-color: #ffcccc; color: #8B0000; font-weight: bold'
-                    if diff == 1: return 'background-color: #fff3cd; color: #856404; font-weight: bold'
-                    return 'background-color: #d4edda; color: #155724'
-                
-                meses_es = {1:"ENERO", 2:"FEBRERO", 3:"MARZO", 4:"ABRIL", 5:"MAYO", 6:"JUNIO", 7:"JULIO", 8:"AGOSTO", 9:"SEPTIEMBRE", 10:"OCTUBRE", 11:"NOVIEMBRE", 12:"DICIEMBRE"}
-                df_v['MES'] = df_v['FECHA VENC'].apply(lambda x: f"{meses_es[x.month]} {x.year}")
-                
-                df_display = df_v[['UNIDAD', 'DOCUMENTO', 'MES', 'FECHA VENC']]
-                
-                st.dataframe(
-                    df_display.style.apply(lambda x: [get_color(row) for row in [df_v.loc[x.name]] for _ in x], axis=1),
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={"FECHA VENC": None}
-                )
+                    if diff <= 0:
+                        bg_color = "rgba(239, 68, 68, 0.15)"
+                        text_color = "#fca5a5"
+                        border_color = "rgba(239, 68, 68, 0.3)"
+                    elif diff == 1:
+                        bg_color = "rgba(245, 158, 11, 0.15)"
+                        text_color = "#fcd34d"
+                        border_color = "rgba(245, 158, 11, 0.3)"
+                    else:
+                        bg_color = "rgba(16, 185, 129, 0.1)"
+                        text_color = "#6ee7b7"
+                        border_color = "rgba(16, 185, 129, 0.2)"
+                    
+                    mes_str = f"{meses_es[venc.month]} {venc.year}"
+                    task_id = row['id']
+                    
+                    r_col1, r_col2 = st.columns([5, 1])
+                    with r_col1:
+                        st.markdown(
+                            f"""
+                            <div style="background-color: {bg_color}; color: {text_color}; padding: 8px 15px; border-radius: 10px; border: 1px solid {border_color}; display: flex; align-items: center; min-height: 38px;">
+                                <div style="flex: 1; font-weight: bold;">{row['UNIDAD']}</div>
+                                <div style="flex: 2; font-weight: 600;">{row['DOCUMENTO']}</div>
+                                <div style="flex: 2;">{mes_str}</div>
+                            </div>
+                            """,
+                            unsafe_allow_html=True
+                        )
+                    with r_col2:
+                        if st.button("✅ Completar", key=f"btn_comp_{task_id}", use_container_width=True):
+                            # Mark as completed and delete
+                            try:
+                                # Save to history
+                                fecha_comp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                run_query("INSERT INTO historial_vencimientos (unidad, tipo, fecha_venc, fecha_completado) VALUES (?, ?, ?, ?)",
+                                             (row['UNIDAD'], row['DOCUMENTO'], str(venc.date()), fecha_comp))
+                                # Delete from vencimientos
+                                run_query("DELETE FROM vencimientos WHERE id=?", (task_id,))
+                                st.toast(f"✅ Completado: {row['UNIDAD']} - {row['DOCUMENTO']}")
+                                time.sleep(0.5)
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Error: {e}")
             else:
                 st.info("No se encontraron registros.")
 
@@ -727,6 +1592,53 @@ if st.session_state.menu_actual == "VENCIMIENTOS":
                     run_query("DELETE FROM cat_vencimientos WHERE tipo=?", (cat_del,))
                     st.warning(f"Eliminada: {cat_del}"); time.sleep(1); st.rerun()
 
+        with tab_hist:
+            st.markdown("#### 📜 Historial de Vencimientos Completados")
+            conn_hist = get_connection()
+            df_hist = pd.read_sql_query("SELECT id, unidad as 'UNIDAD', tipo as 'DOCUMENTO', fecha_venc as 'FECHA VENCIMIENTO', fecha_completado as 'FECHA COMPLETADO' FROM historial_vencimientos ORDER BY fecha_completado DESC", conn_hist)
+            conn_hist.close()
+            if not df_hist.empty:
+                # Cabecera de Tarjetas
+                st.markdown(
+                    """
+                    <div style="background: rgba(255, 255, 255, 0.05); color: #94a3b8; padding: 10px 15px; border-radius: 10px; display: flex; align-items: center; font-weight: bold; border: 1px solid rgba(255, 255, 255, 0.1); margin-bottom: 8px; font-size: 13px;">
+                        <div style="flex: 1;">UNIDAD</div>
+                        <div style="flex: 2;">DOCUMENTO</div>
+                        <div style="flex: 2;">FECHA VENCIMIENTO</div>
+                        <div style="flex: 2;">FECHA COMPLETADO</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True
+                )
+                
+                # Renderizar cada historial en una tarjeta gris con fecha completado en verde
+                for idx, row in df_hist.iterrows():
+                    bg_color = "rgba(255, 255, 255, 0.03)"
+                    text_color = "#cbd5e1"
+                    border_color = "rgba(255, 255, 255, 0.1)"
+                    
+                    st.markdown(
+                        f"""
+                        <div style="background-color: {bg_color}; color: {text_color}; padding: 10px 15px; border-radius: 10px; border: 1px solid {border_color}; display: flex; align-items: center; min-height: 40px; margin-bottom: 8px; font-size: 14px;">
+                            <div style="flex: 1; font-weight: bold;">{row['UNIDAD']}</div>
+                            <div style="flex: 2; font-weight: 600; opacity: 0.9;">{row['DOCUMENTO']}</div>
+                            <div style="flex: 2; opacity: 0.8;">{row['FECHA VENCIMIENTO']}</div>
+                            <div style="flex: 2; color: #6ee7b7; font-weight: 500;">✅ {row['FECHA COMPLETADO']}</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
+                
+                st.markdown("<br>", unsafe_allow_html=True)
+                if st.checkbox("🗑️ Habilitar Limpieza del Historial"):
+                    if st.button("Limpiar Todo el Historial", type="secondary"):
+                        run_query("DELETE FROM historial_vencimientos")
+                        st.success("Historial limpiado.")
+                        time.sleep(0.5)
+                        st.rerun()
+            else:
+                st.info("El historial está vacío.")
+
 # ==============================================================================
 # 8. MÓDULO MANTENIMIENTO
 # ==============================================================================
@@ -735,18 +1647,20 @@ if st.session_state.menu_actual == "MANTENIMIENTO":
     c1, c2 = st.columns([1, 2])
     with c1:
         st.markdown("##### Configurar Unidad")
-        m_unidad = st.text_input("Unidad (Ej. F10)", key="maint_uni_input").upper()
+        m_unidad = st.text_input("Camión / Unidad (Ej. F10)", key="maint_uni_input").upper()
         m_millas_last = st.number_input("Millas Último Servicio", min_value=0, step=100)
         m_intervalo = st.number_input("Intervalo Servicio", value=15000, step=1000)
         if st.button("💾 Guardar Configuración", use_container_width=True):
             if m_unidad:
-                smart_save_tracto(m_unidad)
+                smart_save_camion(m_unidad)
                 run_query("INSERT OR REPLACE INTO mantenimiento VALUES (?,?,?,?)", (m_unidad, m_millas_last, m_intervalo, datetime.now().strftime("%Y-%m-%d")))
                 st.success(f"Configurado para {m_unidad}"); st.rerun()
 
     with c2:
         st.markdown("##### 📊 Estado de la Flota")
-        df_m = pd.read_sql_query("SELECT * FROM mantenimiento", sqlite3.connect(DB_NAME))
+        conn_m = get_connection()
+        df_m = pd.read_sql_query("SELECT * FROM mantenimiento", conn_m)
+        conn_m.close()
         if not df_m.empty:
             for index, row in df_m.iterrows():
                 with st.container():
@@ -763,6 +1677,112 @@ if st.session_state.menu_actual == "MANTENIMIENTO":
                             st.error(f"🚨 VENCIDO")
                             if st.button(f"🛠️ REGISTRAR SERVICIO {row['unidad']}", key=f"btn_{row['unidad']}", type="primary"): popup_mantenimiento(row['unidad'], millas_actuales)
                         else: st.success(f"✅ OK ({restante:,.0f} millas restantes)")
+
+# ==============================================================================
+# 8.5 MÓDULO MODO TV / PROYECCIÓN
+# ==============================================================================
+if st.session_state.menu_actual == "MODO_TV":
+    # 1. CSS personalizado para pantalla completa en TV/Proyección
+    st.markdown("""
+        <style>
+        [data-testid="stHeader"] { display: none !important; }
+        .block-container {
+            padding-top: 1.5rem !important;
+            padding-bottom: 1.5rem !important;
+            padding-left: 2rem !important;
+            padding-right: 2rem !important;
+            max-width: 98% !important;
+        }
+        </style>
+        """, unsafe_allow_html=True)
+    
+    # 2. Barra superior
+    c_title, c_date, c_refresh, c_exit = st.columns([4, 2, 2, 2])
+    with c_title:
+        st.markdown("<h2 style='margin:0; padding:0; color:#e2e8f0;'>📺 OTD Freight <span style='color:#10b981; font-size:16px; font-weight:bold; animation: blink 1.5s infinite;'>● EN VIVO</span></h2><style>@keyframes blink { 0% { opacity: 0.3; } 50% { opacity: 1; } 100% { opacity: 0.3; } }</style>", unsafe_allow_html=True)
+    with c_date:
+        tv_fecha = st.date_input("📅 Fecha Proyectada", value=datetime.now(), key="tv_fecha_input")
+        tv_fecha_str = tv_fecha.strftime("%Y-%m-%d")
+    with c_refresh:
+        refresh_rate = st.selectbox("🔄 Auto-refresco", ["30 segundos", "1 minuto", "5 minutos", "Desactivado"], index=0, key="tv_refresh_rate")
+        refresh_seconds = 30
+        if refresh_rate == "1 minuto": refresh_seconds = 60
+        elif refresh_rate == "5 minutos": refresh_seconds = 300
+        elif refresh_rate == "Desactivado": refresh_seconds = None
+    with c_exit:
+        if st.button("🔙 Salir de Modo TV", type="primary", use_container_width=True, key="btn_exit_tv"):
+            st.session_state.menu_actual = "OPERACIONES"
+            st.rerun()
+            
+    # 3. Fragmento auto-actualizable para la vista en TV
+    @st.fragment(run_every=refresh_seconds)
+    def render_tv_layout(fecha_filtro):
+        df_tv = cargar_dataframe("panel", fecha_filtro)
+        if not df_tv.empty:
+            st.markdown(
+                """
+                <div style="background: rgba(255, 255, 255, 0.05); color: #94a3b8; padding: 12px 18px; border-radius: 12px; display: flex; align-items: center; font-weight: bold; border: 1px solid rgba(255, 255, 255, 0.1); margin-bottom: 10px; font-size: 15px;">
+                    <div style="flex: 0.8;">HORA</div>
+                    <div style="flex: 1.5;">MOVIMIENTO</div>
+                    <div style="flex: 0.8;">CLIENTE</div>
+                    <div style="flex: 1.8;">FOLIO / FACTURA</div>
+                    <div style="flex: 2.5;">CHOFER</div>
+                    <div style="flex: 0.8;">CAMIÓN</div>
+                    <div style="flex: 0.8;">CAJA</div>
+                    <div style="flex: 2.2;">DESTINO</div>
+                    <div style="flex: 1.2; text-align: center;">DOCS</div>
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
+            
+            for idx, row in df_tv.iterrows():
+                mov = str(row['movimiento']).upper()
+                
+                # Asignar tema de color según el movimiento
+                if "EXPORTACION" in mov:
+                    bg_color, text_color, border_color = "rgba(59, 130, 246, 0.15)", "#93c5fd", "rgba(59, 130, 246, 0.35)"
+                elif "IMPORTACION" in mov:
+                    bg_color, text_color, border_color = "rgba(16, 185, 129, 0.15)", "#6ee7b7", "rgba(16, 185, 129, 0.35)"
+                elif "TARIMAS" in mov:
+                    bg_color, text_color, border_color = "rgba(245, 158, 11, 0.15)", "#fcd34d", "rgba(245, 158, 11, 0.35)"
+                else: # TRANSFER
+                    bg_color, text_color, border_color = "rgba(139, 92, 246, 0.15)", "#c084fc", "rgba(139, 92, 246, 0.35)"
+                
+                # Combinar Folio y Factura
+                folio = str(row['folio_cp']) if row['folio_cp'] else ""
+                factura = str(row['factura']) if row['factura'] else ""
+                if folio and factura:
+                    folio_factura = f"{folio} / {factura}"
+                else:
+                    folio_factura = folio or factura or "-"
+                
+                # Badges de documentos
+                cp_badge = "<span style='background: rgba(16, 185, 129, 0.25); border: 1px solid rgba(16, 185, 129, 0.45); padding: 2px 6px; border-radius: 4px; font-size: 11px; color:#6ee7b7; font-weight:bold; margin-right:4px;'>📄 CP</span>" if row['carta_porte'] else ""
+                man_badge = "<span style='background: rgba(16, 185, 129, 0.25); border: 1px solid rgba(16, 185, 129, 0.45); padding: 2px 6px; border-radius: 4px; font-size: 11px; color:#6ee7b7; font-weight:bold;'>📋 MAN</span>" if row['manifiesto'] else ""
+                docs_badges = f"{cp_badge} {man_badge}".strip() if (cp_badge or man_badge) else "<span style='color: #64748b; font-size:13px;'>-</span>"
+                
+                st.markdown(
+                    f"""
+                    <div style="background-color: {bg_color}; color: {text_color}; padding: 16px 20px; border-radius: 12px; border: 1px solid {border_color}; display: flex; align-items: center; min-height: 56px; margin-bottom: 10px; font-size: 16px;">
+                        <div style="flex: 0.8; font-weight: 500;">{row['hora']}</div>
+                        <div style="flex: 1.5; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px;">{mov}</div>
+                        <div style="flex: 0.8; font-weight: 600;">{row['cliente']}</div>
+                        <div style="flex: 1.8; font-family: monospace; font-size: 15px;">{folio_factura}</div>
+                        <div style="flex: 2.5; font-weight: 600; text-transform: uppercase;">{row['operador']}</div>
+                        <div style="flex: 0.8; font-weight: bold;">{row['tracto']}</div>
+                        <div style="flex: 0.8; font-weight: bold;">{row['caja']}</div>
+                        <div style="flex: 2.2; font-size: 15px;">{row['destino'] or ''}</div>
+                        <div style="flex: 1.2; display: flex; gap: 4px; justify-content: center; align-items: center;">{docs_badges}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True
+                )
+            st.caption(f"Última actualización automática: {datetime.now().strftime('%H:%M:%S')}")
+        else:
+            st.info(f"No hay registros de viajes para el {fecha_filtro}.")
+            
+    render_tv_layout(tv_fecha_str)
 
 # ==============================================================================
 # 9. BLOQUE ADMIN & DEV
@@ -870,15 +1890,4 @@ else:
             except Exception as e:
                 st.error(f"Error preparando el Sandbox: {e}")
             
-    st.markdown('</div>', unsafe_allow_html=True)
-from datetime import datetime
-
-# Al momento de guardar la boleta
-fecha_publicacion = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-# Ejemplo de inserción en SQLite
-run_query(
-    "INSERT INTO boletas (fecha, movimiento, descripcion, tracto, operador, fecha_publicacion) VALUES (?, ?, ?, ?, ?, ?)",
-    (fecha, movimiento, descripcion, tracto, operador, fecha_publicacion)
-)
-
+st.markdown('</div>', unsafe_allow_html=True)
