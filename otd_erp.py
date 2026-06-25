@@ -44,9 +44,9 @@ def run_auto_backup():
     if not os.path.exists(BACKUP_DIR): os.makedirs(BACKUP_DIR)
     try:
         backups = sorted([f for f in os.listdir(BACKUP_DIR) if f.endswith(".db")], reverse=True)
-        if not backups or (datetime.now() - datetime.strptime(backups[0].replace("backup_", "").replace(".db", ""), "%Y%m%d_%H%M") > timedelta(hours=1)):
+        if not backups or (get_local_now() - datetime.strptime(backups[0].replace("backup_", "").replace(".db", ""), "%Y%m%d_%H%M") > timedelta(hours=1)):
             if os.path.exists(DB_NAME):
-                shutil.copy(DB_NAME, f"{BACKUP_DIR}/backup_{datetime.now().strftime('%Y%m%d_%H%M')}.db")
+                shutil.copy(DB_NAME, f"{BACKUP_DIR}/backup_{get_local_now().strftime('%Y%m%d_%H%M')}.db")
     except: pass
 
 run_auto_backup()
@@ -150,6 +150,20 @@ def translate_sqlite_to_postgres(query):
             query = "INSERT INTO mantenimiento VALUES (%s, %s, %s, %s) ON CONFLICT (unidad) DO UPDATE SET ultimo_servicio_millas = EXCLUDED.ultimo_servicio_millas, intervalo_millas = EXCLUDED.intervalo_millas, fecha_servicio = EXCLUDED.fecha_servicio"
             
     return query
+
+
+
+def get_local_now():
+    from datetime import timezone
+    offset_hours = -5
+    try:
+        # Try loading offset from config table in Supabase
+        res = run_query("SELECT valor FROM config WHERE clave='timezone_offset'")
+        if res:
+            offset_hours = float(res[0][0])
+    except:
+        pass
+    return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=offset_hours)
 
 def run_query(query, params=()):
     is_postgres = "postgres_url" in st.secrets and st.secrets["postgres_url"] and "[YOUR-PASSWORD]" not in st.secrets["postgres_url"]
@@ -444,7 +458,7 @@ def get_cajas_list():
     return [row[0] for row in data]
 
 def get_cajas_ocupados_hoy():
-    hoy_str = datetime.now().strftime("%Y-%m-%d")
+    hoy_str = get_local_now().strftime("%Y-%m-%d")
     data = run_query("SELECT DISTINCT caja FROM panel WHERE fecha = ?", (hoy_str,))
     return {row[0].upper() for row in data if row[0]}
 
@@ -461,12 +475,12 @@ def get_choferes_list():
     return [row[0] for row in data]
 
 def get_ocupados_hoy():
-    hoy_str = datetime.now().strftime("%Y-%m-%d")
+    hoy_str = get_local_now().strftime("%Y-%m-%d")
     data = run_query("SELECT DISTINCT operador FROM panel WHERE fecha = ?", (hoy_str,))
     return {row[0].upper() for row in data if row[0]}
 
 def get_camiones_ocupados_hoy():
-    hoy_str = datetime.now().strftime("%Y-%m-%d")
+    hoy_str = get_local_now().strftime("%Y-%m-%d")
     data = run_query("SELECT DISTINCT tracto FROM panel WHERE fecha = ?", (hoy_str,))
     return {row[0].upper() for row in data if row[0]}
 
@@ -493,7 +507,7 @@ def get_flota_dict():
 
 def generar_excel_perfecto(fecha_filtro):
     output = io.BytesIO()
-    if not fecha_filtro: fecha_filtro = datetime.now().strftime("%Y-%m-%d")
+    if not fecha_filtro: fecha_filtro = get_local_now().strftime("%Y-%m-%d")
     
     df_panel = cargar_dataframe("panel", fecha_filtro).drop(columns=['rowid', 'ip_log', 'status_dia'], errors='ignore').rename(columns={'operador': 'chofer', 'tracto': 'camion'})
     if 'fecha' in df_panel.columns: df_panel['fecha'] = df_panel['fecha'].dt.strftime('%Y-%m-%d')
@@ -519,7 +533,7 @@ def popup_mantenimiento(unidad, millas_actuales):
     st.markdown(f"### 🚛 Unidad: {unidad}")
     st.info(f"📍 **Nuevo Base:** {millas_actuales:,.0f} millas")
     if st.button("✅ Confirmar", type="primary"):
-        run_query("UPDATE mantenimiento SET ultimo_servicio_millas=?, fecha_servicio=? WHERE unidad=?", (millas_actuales, datetime.now().strftime("%Y-%m-%d"), unidad))
+        run_query("UPDATE mantenimiento SET ultimo_servicio_millas=?, fecha_servicio=? WHERE unidad=?", (millas_actuales, get_local_now().strftime("%Y-%m-%d"), unidad))
         st.success("Registrado"); st.rerun()
 
 # --- 0. CHECK MODO TV DIRECTO ---
@@ -541,7 +555,7 @@ if "tv" in st.query_params and st.query_params["tv"] == "true":
     with c_title:
         st.markdown("<h2 style='margin:0; padding:0; color:#e2e8f0;'>📺 OTD Freight <span style='color:#10b981; font-size:16px; font-weight:bold; animation: blink 1.5s infinite;'>● EN VIVO</span></h2><style>@keyframes blink { 0% { opacity: 0.3; } 50% { opacity: 1; } 100% { opacity: 0.3; } }</style>", unsafe_allow_html=True)
     with c_date:
-        tv_fecha = st.date_input("📅 Fecha Proyectada", value=datetime.now(), key="tv_only_fecha_input")
+        tv_fecha = st.date_input("📅 Fecha Proyectada", value=get_local_now(), key="tv_only_fecha_input")
         tv_fecha_str = tv_fecha.strftime("%Y-%m-%d")
     with c_refresh:
         refresh_rate = st.selectbox("🔄 Auto-refresco", ["30 segundos", "1 minuto", "5 minutos", "Desactivado"], index=0, key="tv_only_refresh_rate")
@@ -610,7 +624,7 @@ if "tv" in st.query_params and st.query_params["tv"] == "true":
                     """,
                     unsafe_allow_html=True
                 )
-            st.caption(f"Última actualización automática: {datetime.now().strftime('%H:%M:%S')}")
+            st.caption(f"Última actualización automática: {get_local_now().strftime('%H:%M:%S')}")
         else:
             st.info(f"No hay registros de viajes para el {fecha_filtro}.")
             
@@ -640,7 +654,7 @@ if st.session_state.menu_actual == "OPERACIONES":
     with col_stats:
         c1, c2, c3 = st.columns(3)
         with c1: 
-            fecha_dt = st.date_input("📅 Fecha", datetime.now())
+            fecha_dt = st.date_input("📅 Fecha", get_local_now())
             fecha_str = fecha_dt.strftime("%Y-%m-%d")
         with c2:
             tc_val = st.number_input("💲 TC (MXN)", value=get_tc(), step=0.1)
@@ -709,7 +723,7 @@ if st.session_state.menu_actual == "OPERACIONES":
             if moneda == "MXN": total = (base * tc_val + (15*tc_val if basc else 0)) * 1.12
             else: total = base + (15 if basc else 0)
             
-            hora_actual = datetime.now().strftime("%H:%M:%S")
+            hora_actual = get_local_now().strftime("%H:%M:%S")
             cp_val = "SI" if st.session_state.k_carta_porte else "NO"
             man_val = "SI" if st.session_state.k_manifiesto else "NO"
             run_query("""
@@ -782,7 +796,7 @@ if st.session_state.menu_actual == "OPERACIONES":
                 if col_save.button("💾 GUARDAR OPERACIONES", type="primary"):
                     c_ops, c_gas = 0, 0
                     fechas_afectadas = set()
-                    hora_actual = datetime.now().strftime("%H:%M:%S")
+                    hora_actual = get_local_now().strftime("%H:%M:%S")
                     
                     for idx, row in edited_xml.iterrows():
                         fechas_afectadas.add(row['Fecha'])
@@ -1429,7 +1443,7 @@ if st.session_state.menu_actual == "VENCIMIENTOS":
             c_mes, c_anio = st.columns(2)
             meses_input = ["ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO", "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE"]
             mes_sel = c_mes.selectbox("Mes Vencimiento", meses_input, key="venc_new_mes")
-            anio_sel = c_anio.number_input("Año", value=datetime.now().year, step=1, key="venc_new_anio")
+            anio_sel = c_anio.number_input("Año", value=get_local_now().year, step=1, key="venc_new_anio")
             
             if st.button("💾 GUARDAR", key="btn_save_venc"):
                 if v_uni:
@@ -1513,7 +1527,7 @@ if st.session_state.menu_actual == "VENCIMIENTOS":
                 for idx, row in df_v.iterrows():
                     venc = row['FECHA VENC']
                     # Calculate style
-                    hoy = datetime.now()
+                    hoy = get_local_now()
                     meses_venc = venc.year * 12 + venc.month
                     meses_hoy = hoy.year * 12 + hoy.month
                     diff = meses_venc - meses_hoy
@@ -1551,7 +1565,7 @@ if st.session_state.menu_actual == "VENCIMIENTOS":
                             # Mark as completed and delete
                             try:
                                 # Save to history
-                                fecha_comp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                fecha_comp = get_local_now().strftime("%Y-%m-%d %H:%M:%S")
                                 run_query("INSERT INTO historial_vencimientos (unidad, tipo, fecha_venc, fecha_completado) VALUES (?, ?, ?, ?)",
                                              (row['UNIDAD'], row['DOCUMENTO'], str(venc.date()), fecha_comp))
                                 # Delete from vencimientos
@@ -1653,7 +1667,7 @@ if st.session_state.menu_actual == "MANTENIMIENTO":
         if st.button("💾 Guardar Configuración", use_container_width=True):
             if m_unidad:
                 smart_save_camion(m_unidad)
-                run_query("INSERT OR REPLACE INTO mantenimiento VALUES (?,?,?,?)", (m_unidad, m_millas_last, m_intervalo, datetime.now().strftime("%Y-%m-%d")))
+                run_query("INSERT OR REPLACE INTO mantenimiento VALUES (?,?,?,?)", (m_unidad, m_millas_last, m_intervalo, get_local_now().strftime("%Y-%m-%d")))
                 st.success(f"Configurado para {m_unidad}"); st.rerun()
 
     with c2:
@@ -1701,7 +1715,7 @@ if st.session_state.menu_actual == "MODO_TV":
     with c_title:
         st.markdown("<h2 style='margin:0; padding:0; color:#e2e8f0;'>📺 OTD Freight <span style='color:#10b981; font-size:16px; font-weight:bold; animation: blink 1.5s infinite;'>● EN VIVO</span></h2><style>@keyframes blink { 0% { opacity: 0.3; } 50% { opacity: 1; } 100% { opacity: 0.3; } }</style>", unsafe_allow_html=True)
     with c_date:
-        tv_fecha = st.date_input("📅 Fecha Proyectada", value=datetime.now(), key="tv_fecha_input")
+        tv_fecha = st.date_input("📅 Fecha Proyectada", value=get_local_now(), key="tv_fecha_input")
         tv_fecha_str = tv_fecha.strftime("%Y-%m-%d")
     with c_refresh:
         refresh_rate = st.selectbox("🔄 Auto-refresco", ["30 segundos", "1 minuto", "5 minutos", "Desactivado"], index=0, key="tv_refresh_rate")
@@ -1778,7 +1792,7 @@ if st.session_state.menu_actual == "MODO_TV":
                     """,
                     unsafe_allow_html=True
                 )
-            st.caption(f"Última actualización automática: {datetime.now().strftime('%H:%M:%S')}")
+            st.caption(f"Última actualización automática: {get_local_now().strftime('%H:%M:%S')}")
         else:
             st.info(f"No hay registros de viajes para el {fecha_filtro}.")
             
